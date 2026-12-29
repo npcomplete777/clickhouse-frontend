@@ -632,6 +632,14 @@ func (c *Conn) buildClickHouseContext(
 	onEvent func(storage.ExecutionEvent),
 ) context.Context {
 	settings := clickhouse.Settings{}
+	// If server supports modern ClickHouse JSON type, serialize raw JSON columns as strings over Native TCP
+	// unless session is locked to strict readonly=1 (readonly=2 and readonly=0 both permit format settings).
+	c.mu.Lock()
+	supportsJSON := c.cachedCaps != nil && c.cachedCaps.SupportsNativeJSON
+	c.mu.Unlock()
+	if supportsJSON {
+		settings["output_format_native_write_json_as_string"] = 1
+	}
 	if req.Limits.MaxBytesToRead > 0 {
 		settings["max_bytes_to_read"] = req.Limits.MaxBytesToRead
 	}

@@ -19,7 +19,7 @@ const (
 	tokComma
 	tokLParen
 	tokRParen
-	tokOp // ==, !=, >=, <=, >, <, =~, !~, =, +, -, *, /
+	tokOp
 )
 
 type token struct {
@@ -34,12 +34,10 @@ func tokenize(src string) ([]token, error) {
 	n := len(src)
 
 	for i < n {
-		// Skip whitespace
 		if unicode.IsSpace(rune(src[i])) {
 			i++
 			continue
 		}
-		// Skip // or -- line comments
 		if i+1 < n && ((src[i] == '/' && src[i+1] == '/') || (src[i] == '-' && src[i+1] == '-')) {
 			for i < n && src[i] != '\n' {
 				i++
@@ -86,7 +84,7 @@ func tokenize(src string) ([]token, error) {
 			if i >= n {
 				return nil, fmt.Errorf("unterminated string literal at pos %d", start)
 			}
-			i++ // consume closing quote
+			i++
 			toks = append(toks, token{typ: tokString, val: sb.String(), pos: start})
 
 		case '=', '!', '>', '<', '+', '-', '*', '/':
@@ -100,7 +98,6 @@ func tokenize(src string) ([]token, error) {
 				}
 			}
 			if ch == '!' && i+1 < n && unicode.IsLetter(rune(src[i+1])) {
-				// e.g. !contains
 				i++
 				idStart := i
 				for i < n && (unicode.IsLetter(rune(src[i])) || unicode.IsDigit(rune(src[i])) || src[i] == '_') {
@@ -120,7 +117,6 @@ func tokenize(src string) ([]token, error) {
 					i++
 				}
 				numPart := src[start:i]
-				// Check duration suffix (ms, s, m, h, d)
 				unitStart := i
 				for i < n && unicode.IsLetter(rune(src[i])) {
 					i++
@@ -154,7 +150,6 @@ func tokenize(src string) ([]token, error) {
 					toks = append(toks, token{typ: tokIdent, val: val, pos: start})
 					continue
 				}
-				// Allow dotted identifiers like attributes.http.status_code or system.query_log
 				for i < n && (unicode.IsLetter(rune(src[i])) || unicode.IsDigit(rune(src[i])) || src[i] == '_' || src[i] == '.') {
 					i++
 				}
@@ -213,13 +208,10 @@ func ParsePipeline(input string) (*PipelineAST, error) {
 	p := &parser{toks: toks}
 	ast := &PipelineAST{}
 
-	// Optional leading pipe (if user writes "| where ..." against active dataset)
 	if p.cur().typ == tokIdent {
-		// Check if first ident is actually a stage keyword rather than a source table
 		firstLower := strings.ToLower(p.cur().val)
 		switch firstLower {
-		case "where", "filter", "extend", "project", "select", "summarize", "stats", "sort", "order", "limit", "take", "top":
-			// Implicit dataset source
+		case "where", "filter", "extend", "project", "select", "summarize", "stats", "sort", "order", "limit", "take", "head", "top":
 		default:
 			ast.Source = p.next().val
 		}
@@ -353,10 +345,9 @@ func (p *parser) parseExtend() (*ExtendStage, error) {
 func (p *parser) parseProject() (*ProjectStage, error) {
 	st := &ProjectStage{}
 	for {
-		// Either `alias = expr` or `expr`
 		if p.cur().typ == tokIdent && p.pos+1 < len(p.toks) && p.toks[p.pos+1].typ == tokOp && p.toks[p.pos+1].val == "=" {
 			alias := p.next().val
-			p.next() // '='
+			p.next()
 			expr, err := p.parseExpr()
 			if err != nil {
 				return nil, err
@@ -391,22 +382,21 @@ func (p *parser) parseSummarize() (*SummarizeStage, error) {
 		alias := ""
 		if p.cur().typ == tokIdent && p.pos+1 < len(p.toks) && p.toks[p.pos+1].typ == tokOp && p.toks[p.pos+1].val == "=" {
 			alias = p.next().val
-			p.next() // '='
+			p.next()
 		}
 
 		if p.cur().typ != tokIdent {
 			return nil, fmt.Errorf("expected aggregation function in summarize, got %q", p.cur().val)
 		}
-		fnName := p.next().val
+		rawFnName := p.next().val
 		if p.cur().typ != tokLParen {
-			return nil, fmt.Errorf("expected '(' after aggregation %s", fnName)
+			return nil, fmt.Errorf("expected '(' after aggregation %s", rawFnName)
 		}
-		p.next() // '('
+		p.next()
 
-		spec := AggSpec{Alias: alias, Func: strings.ToLower(fnName)}
+		spec := AggSpec{Alias: alias, Func: canonicalAggName(rawFnName)}
 
-		// Support ClickHouse curried quantile(0.99)(col) syntax!
-		if spec.Func == "quantile" || spec.Func == "quantiletdigest" {
+		if strings.EqualFold(spec.Func, "quantile") || strings.EqualFold(spec.Func, "quantileTDigest") {
 			qExpr, err := p.parseExpr()
 			if err != nil {
 				return nil, err
@@ -417,13 +407,12 @@ func (p *parser) parseSummarize() (*SummarizeStage, error) {
 				spec.Quantile = 0.99
 			}
 			if p.cur().typ == tokComma {
-				// Also support quantile(0.99, col) convenience syntax!
 				p.next()
 				argExpr, err := p.parseExpr()
 				if err != nil {
 					return nil, err
 				}
-				spec.Arg = &argExpr
+				spec.Args = []Expr{argExpr}
 				if p.cur().typ != tokRParen {
 					return nil, fmt.Errorf("expected ')' after quantile arguments")
 				}
@@ -441,28 +430,33 @@ func (p *parser) parseSummarize() (*SummarizeStage, error) {
 				if err != nil {
 					return nil, err
 				}
-				spec.Arg = &argExpr
+				spec.Args = []Expr{argExpr}
 				if p.cur().typ != tokRParen {
 					return nil, fmt.Errorf("expected ')' after quantile column")
 				}
 				p.next()
 			}
 		} else {
-			if p.cur().typ != tokRParen {
+			// Support 0, 1, or multi-argument aggregations (e.g. sumIf(amount_usd, status == "rail_timeout"), argMax(rail, ts))
+			for p.cur().typ != tokRParen && p.cur().typ != tokEOF {
 				argExpr, err := p.parseExpr()
 				if err != nil {
 					return nil, err
 				}
-				spec.Arg = &argExpr
+				spec.Args = append(spec.Args, argExpr)
+				if p.cur().typ == tokComma {
+					p.next()
+				} else {
+					break
+				}
 			}
 			if p.cur().typ != tokRParen {
-				return nil, fmt.Errorf("expected ')' after %s", fnName)
+				return nil, fmt.Errorf("expected ')' after %s", rawFnName)
 			}
 			p.next()
 		}
 
-		// Map p50 / p90 / p95 / p99 shorthands
-		switch spec.Func {
+		switch strings.ToLower(rawFnName) {
 		case "p50":
 			spec.Func = "quantile"
 			spec.Quantile = 0.50
@@ -478,10 +472,10 @@ func (p *parser) parseSummarize() (*SummarizeStage, error) {
 		}
 
 		if spec.Alias == "" {
-			if spec.Arg != nil && spec.Arg.Kind == ExprIdent {
-				spec.Alias = fmt.Sprintf("%s_%s", strings.ToLower(fnName), strings.ReplaceAll(spec.Arg.Ident, ".", "_"))
+			if len(spec.Args) > 0 && spec.Args[0].Kind == ExprIdent {
+				spec.Alias = fmt.Sprintf("%s_%s", strings.ToLower(rawFnName), strings.ReplaceAll(spec.Args[0].Ident, ".", "_"))
 			} else {
-				spec.Alias = strings.ToLower(fnName)
+				spec.Alias = strings.ToLower(rawFnName)
 			}
 		}
 
@@ -511,9 +505,7 @@ func (p *parser) parseSummarize() (*SummarizeStage, error) {
 			gs := GroupSpec{Alias: alias, Expr: expr}
 			if expr.Kind == ExprCall && strings.EqualFold(expr.Func, "bin") && len(expr.Args) == 2 {
 				gs.Expr = expr.Args[0]
-				if expr.Args[1].Kind == ExprDuration {
-					gs.BinInterval = expr.Args[1].Str
-				} else if expr.Args[1].Kind == ExprString {
+				if expr.Args[1].Kind == ExprDuration || expr.Args[1].Kind == ExprString {
 					gs.BinInterval = expr.Args[1].Str
 				}
 				if gs.Alias == "" {
@@ -532,6 +524,45 @@ func (p *parser) parseSummarize() (*SummarizeStage, error) {
 	return st, nil
 }
 
+// canonicalAggName preserves ClickHouse case-sensitive combinators (like countIf, sumIf, avgIf, argMax)
+// while normalizing common lowercase/SQL synonyms.
+func canonicalAggName(raw string) string {
+	switch strings.ToLower(raw) {
+	case "count":
+		return "count"
+	case "countif":
+		return "countIf"
+	case "sum":
+		return "sum"
+	case "sumif":
+		return "sumIf"
+	case "avg", "mean":
+		return "avg"
+	case "avgif":
+		return "avgIf"
+	case "min":
+		return "min"
+	case "max":
+		return "max"
+	case "uniq", "count_distinct", "dcount":
+		return "uniq"
+	case "uniqif":
+		return "uniqIf"
+	case "stddev":
+		return "stddevPop"
+	case "argmax":
+		return "argMax"
+	case "argmin":
+		return "argMin"
+	case "any":
+		return "any"
+	case "quantile", "quantiletdigest":
+		return "quantile"
+	default:
+		return raw
+	}
+}
+
 func (p *parser) parseSort() (*SortStage, error) {
 	st := &SortStage{}
 	for {
@@ -539,7 +570,7 @@ func (p *parser) parseSort() (*SortStage, error) {
 			return nil, fmt.Errorf("expected field name in sort, got %q", p.cur().val)
 		}
 		field := p.next().val
-		desc := true // Default desc for telemetry triage unless asc specified
+		desc := true
 		if p.matchIdentCI("asc") {
 			desc = false
 		} else if p.matchIdentCI("desc") {
@@ -555,7 +586,6 @@ func (p *parser) parseSort() (*SortStage, error) {
 	return st, nil
 }
 
-// Expression precedence: OR -> AND -> NOT -> Comparison -> Additive -> Multiplicative -> Primary
 func (p *parser) parseExpr() (Expr, error) {
 	return p.parseOr()
 }
@@ -609,10 +639,22 @@ func (p *parser) parseComparison() (Expr, error) {
 		return Expr{}, err
 	}
 
-	// Check keyword comparison operators: in, contains, !contains, startsWith, has
 	if p.cur().typ == tokIdent {
 		kw := strings.ToLower(p.cur().val)
 		switch kw {
+		case "is":
+			p.next()
+			neg := p.matchIdentCI("not")
+			if p.matchIdentCI("null") || p.matchIdentCI("empty") {
+				l := left
+				op := "is null"
+				if neg {
+					op = "is not null"
+				}
+				return Expr{Kind: ExprUnary, Op: op, Left: &l}, nil
+			}
+			return Expr{}, fmt.Errorf("expected 'null' or 'empty' after 'is'")
+
 		case "in":
 			p.next()
 			if p.cur().typ != tokLParen {
@@ -758,7 +800,6 @@ func (p *parser) parsePrimary() (Expr, error) {
 		if strings.EqualFold(t.val, "false") {
 			return Expr{Kind: ExprBool, Bool: false}, nil
 		}
-		// Function call
 		if p.cur().typ == tokLParen {
 			p.next()
 			var args []Expr
@@ -818,15 +859,13 @@ func FormatPipeline(ast *PipelineAST) string {
 		case StageSummarize:
 			var aggs []string
 			for _, ag := range st.Summarize.Aggs {
-				call := fmt.Sprintf("%s()", ag.Func)
+				var argStrs []string
+				for _, a := range ag.Args {
+					argStrs = append(argStrs, formatExpr(a))
+				}
+				call := fmt.Sprintf("%s(%s)", ag.Func, strings.Join(argStrs, ", "))
 				if ag.Func == "quantile" {
-					argStr := ""
-					if ag.Arg != nil {
-						argStr = formatExpr(*ag.Arg)
-					}
-					call = fmt.Sprintf("quantile(%g)(%s)", ag.Quantile, argStr)
-				} else if ag.Arg != nil {
-					call = fmt.Sprintf("%s(%s)", ag.Func, formatExpr(*ag.Arg))
+					call = fmt.Sprintf("quantile(%g)(%s)", ag.Quantile, strings.Join(argStrs, ", "))
 				}
 				if ag.Alias != "" {
 					aggs = append(aggs, fmt.Sprintf("%s = %s", ag.Alias, call))
@@ -886,6 +925,9 @@ func formatExpr(e Expr) string {
 		}
 		return "false"
 	case ExprUnary:
+		if e.Op == "is null" || e.Op == "is not null" {
+			return fmt.Sprintf("%s %s", formatExpr(*e.Left), e.Op)
+		}
 		if e.Op == "not" {
 			return "not (" + formatExpr(*e.Left) + ")"
 		}
@@ -903,13 +945,16 @@ func formatExpr(e Expr) string {
 		}
 		return fmt.Sprintf("%s(%s)", e.Func, strings.Join(args, ", "))
 	case ExprBinary:
+		if e.Op == "or" {
+			return fmt.Sprintf("(%s or %s)", formatExpr(*e.Left), formatExpr(*e.Right))
+		}
 		return fmt.Sprintf("%s %s %s", formatExpr(*e.Left), e.Op, formatExpr(*e.Right))
 	default:
 		return ""
 	}
 }
 
-// ExtractChips derives interactive Visual Filter Pills from top-level ANDed `| where` comparisons.
+// ExtractChips derives interactive Visual Filter Pills from top-level ANDed `| where` clauses.
 func ExtractChips(ast *PipelineAST) []FilterChip {
 	if ast == nil {
 		return nil
@@ -923,33 +968,9 @@ func ExtractChips(ast *PipelineAST) []FilterChip {
 			collect(*e.Right)
 			return
 		}
-		if e.Kind == ExprIn && e.Left != nil && e.Left.Kind == ExprIdent {
-			var vals []string
-			for _, it := range e.List {
-				vals = append(vals, literalToString(it))
-			}
+		if chip, ok := exprToChip(e, idx+1); ok {
 			idx++
-			chips = append(chips, FilterChip{
-				ID:      fmt.Sprintf("chip-%d", idx),
-				Field:   e.Left.Ident,
-				Op:      "in",
-				Values:  vals,
-				Value:   strings.Join(vals, ", "),
-				Enabled: true,
-			})
-			return
-		}
-		if e.Kind == ExprBinary && e.Left != nil && e.Right != nil && e.Left.Kind == ExprIdent {
-			if isLiteralExpr(*e.Right) {
-				idx++
-				chips = append(chips, FilterChip{
-					ID:      fmt.Sprintf("chip-%d", idx),
-					Field:   e.Left.Ident,
-					Op:      e.Op,
-					Value:   literalToString(*e.Right),
-					Enabled: true,
-				})
-			}
+			chips = append(chips, chip)
 		}
 	}
 
@@ -959,6 +980,98 @@ func ExtractChips(ast *PipelineAST) []FilterChip {
 		}
 	}
 	return chips
+}
+
+func exprToChip(e Expr, seq int) (FilterChip, bool) {
+	if e.Kind == ExprUnary && (e.Op == "is null" || e.Op == "is not null") && e.Left != nil && e.Left.Kind == ExprIdent {
+		return FilterChip{
+			ID:      fmt.Sprintf("chip-%d", seq),
+			Field:   e.Left.Ident,
+			Op:      e.Op,
+			Value:   "",
+			Enabled: true,
+		}, true
+	}
+	if e.Kind == ExprIn && e.Left != nil && e.Left.Kind == ExprIdent {
+		var vals []string
+		for _, it := range e.List {
+			vals = append(vals, literalToString(it))
+		}
+		return FilterChip{
+			ID:      fmt.Sprintf("chip-%d", seq),
+			Field:   e.Left.Ident,
+			Op:      "in",
+			Values:  vals,
+			Value:   strings.Join(vals, ", "),
+			Enabled: true,
+		}, true
+	}
+	if e.Kind == ExprBinary && e.Left != nil && e.Right != nil && e.Left.Kind == ExprIdent && isLiteralExpr(*e.Right) {
+		return FilterChip{
+			ID:      fmt.Sprintf("chip-%d", seq),
+			Field:   e.Left.Ident,
+			Op:      e.Op,
+			Value:   literalToString(*e.Right),
+			Enabled: true,
+		}, true
+	}
+	return FilterChip{}, false
+}
+
+// RemoveChipFromQuery parses the piped query, removes the exact AST filter predicate matching
+// chipID (e.g. "chip-1") regardless of operator (`in (...)`, `==`, single/double quotes, compound `and`),
+// and formats the updated AST back into clean Piped QL.
+func RemoveChipFromQuery(pipedQuery, chipID string) (string, error) {
+	ast, err := ParsePipeline(pipedQuery)
+	if err != nil {
+		return "", err
+	}
+
+	idx := 0
+	var pruneExpr func(e Expr) (*Expr, bool)
+	pruneExpr = func(e Expr) (*Expr, bool) {
+		if e.Kind == ExprBinary && e.Op == "and" && e.Left != nil && e.Right != nil {
+			newLeft, removedL := pruneExpr(*e.Left)
+			newRight, removedR := pruneExpr(*e.Right)
+			if newLeft == nil && newRight == nil {
+				return nil, true
+			}
+			if newLeft == nil {
+				return newRight, true
+			}
+			if newRight == nil {
+				return newLeft, true
+			}
+			out := Expr{Kind: ExprBinary, Op: "and", Left: newLeft, Right: newRight}
+			return &out, removedL || removedR
+		}
+		if _, ok := exprToChip(e, idx+1); ok {
+			idx++
+			curID := fmt.Sprintf("chip-%d", idx)
+			if curID == chipID {
+				return nil, true
+			}
+		}
+		cp := e
+		return &cp, false
+	}
+
+	var keptStages []Stage
+	for _, st := range ast.Stages {
+		if st.Kind == StageWhere && st.Where != nil {
+			rem, _ := pruneExpr(st.Where.Expr)
+			if rem != nil {
+				keptStages = append(keptStages, Stage{
+					Kind:  StageWhere,
+					Where: &WhereStage{Expr: *rem},
+				})
+			}
+			continue
+		}
+		keptStages = append(keptStages, st)
+	}
+	ast.Stages = keptStages
+	return FormatPipeline(ast), nil
 }
 
 func isLiteralExpr(e Expr) bool {

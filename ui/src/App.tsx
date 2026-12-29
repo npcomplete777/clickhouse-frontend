@@ -322,6 +322,11 @@ export const App: React.FC = () => {
             lenses={lenses}
             activeLensId={activeLensId}
             onSelectLens={setActiveLensId}
+            savedViews={views}
+            onRefreshViews={async () => {
+              const res = await api.listViews();
+              setViews(res.views || []);
+            }}
             externalQueryPatch={explorerPatch}
             governance={governance}
             onPivotTrace={(tid) => {

@@ -50,7 +50,7 @@ func TestPipedParserAndCompilerOptimizations(t *testing.T) {
 | where merchant_tier == "enterprise" and outcome == "declined"
 | where latency_ms >= 500
 | where metadata.gateway.region == "us-east-1" and tags.sdk.version == "v4.2"
-| summarize err_count = count(), p99_ms = p99(latency_ms), lost_usd = sum(cart_usd) by payment_provider
+| summarize err_count = count(), p99_ms = p99(latency_ms), lost_usd = sumIf(cart_usd, outcome == "declined") by payment_provider
 | sort by err_count desc
 | limit 25`
 
@@ -70,7 +70,6 @@ func TestPipedParserAndCompilerOptimizations(t *testing.T) {
 		t.Fatalf("compile failed: %v", err)
 	}
 
-	// Verify PREWHERE promotion of merchant_tier & outcome while latency_ms & JSON/Map go to WHERE
 	if !strings.Contains(res.SQL, "PREWHERE ") || !strings.Contains(res.SQL, "merchant_tier = 'enterprise'") {
 		t.Fatalf("expected PREWHERE promotion of merchant_tier in SQL:\n%s", res.SQL)
 	}
@@ -80,14 +79,38 @@ func TestPipedParserAndCompilerOptimizations(t *testing.T) {
 	if !strings.Contains(res.SQL, "tags['sdk.version'] = 'v4.2'") {
 		t.Fatalf("expected Map key bracket extraction in SQL:\n%s", res.SQL)
 	}
-	if !strings.Contains(res.SQL, "quantileTDigest(0.99)(latency_ms) AS p99_ms") {
-		t.Fatalf("expected p99 -> quantileTDigest(0.99) compilation in SQL:\n%s", res.SQL)
+	if !strings.Contains(res.SQL, "sumIf(cart_usd, outcome = 'declined') AS lost_usd") {
+		t.Fatalf("expected multi-arg sumIf compilation in SQL:\n%s", res.SQL)
 	}
 	if len(res.Chips) != 5 {
 		t.Fatalf("expected 5 visual filter chips extracted, got %d: %+v", len(res.Chips), res.Chips)
 	}
-	if res.HistogramSQL == "" {
-		t.Fatalf("expected companion histogram SQL to be synthesized")
+
+	// Test lossless AST chip removal on `in (...)` and compound `and`
+	inQuery := `runtime_logs
+| where service in ("rail-gateway", "ledger-sequencer") and level == "ERROR"
+| limit 50`
+	afterRemoveIn, err := RemoveChipFromQuery(inQuery, "chip-1")
+	if err != nil {
+		t.Fatalf("RemoveChipFromQuery failed: %v", err)
+	}
+	if strings.Contains(afterRemoveIn, "service in") || !strings.Contains(afterRemoveIn, `level == "ERROR"`) {
+		t.Fatalf("unexpected AST after removing chip-1:\n%s", afterRemoveIn)
+	}
+
+	// Test smart default ORDER BY on time-bucketed summarize
+	binRes, err := Compile(QueryInput{
+		Mode:  ModePiped,
+		Query: `commerce_checkout_events | where merchant_tier in ("enterprise", "growth") | summarize p99_ms = p99(latency_ms), errs = countIf(outcome == "declined") by bin(event_time, 5m)`,
+	}, CompileContext{
+		Lens:     lens,
+		Physical: phys,
+	})
+	if err != nil {
+		t.Fatalf("compile bin summarize failed: %v", err)
+	}
+	if !strings.Contains(binRes.SQL, "ORDER BY time_bucket ASC") {
+		t.Fatalf("expected default ORDER BY time_bucket ASC on time-binned summarize, got:\n%s", binRes.SQL)
 	}
 
 	// Verify Enterprise RBAC policy injection

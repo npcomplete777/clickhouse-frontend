@@ -81,6 +81,18 @@ export const api = {
       body: JSON.stringify({ yaml }),
     }),
 
+  lensToYAML: (lens: Partial<DatasetLens>) =>
+    fetchJSON<{ yaml: string }>('/api/v1/semantic/to-yaml', {
+      method: 'POST',
+      body: JSON.stringify(lens),
+    }),
+
+  lensFromYAML: (yaml: string) =>
+    fetchJSON<{ lens: DatasetLens }>('/api/v1/semantic/from-yaml', {
+      method: 'POST',
+      body: JSON.stringify({ yaml }),
+    }),
+
   deleteLens: (id: string) =>
     fetchJSON<{ deleted: string }>(`/api/v1/lenses/${encodeURIComponent(id)}`, {
       method: 'DELETE',
@@ -93,6 +105,17 @@ export const api = {
     fetchJSON<{ view: SavedView }>('/api/v1/views', {
       method: 'POST',
       body: JSON.stringify(view),
+    }),
+
+  deleteView: (id: string) =>
+    fetchJSON<{ deleted: string }>(`/api/v1/views/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  mutateQuery: (query: string, removeChipId: string) =>
+    fetchJSON<{ query: string }>('/api/v1/query/mutate', {
+      method: 'POST',
+      body: JSON.stringify({ query, remove_chip_id: removeChipId }),
     }),
 
   preflightQuery: (

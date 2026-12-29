@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 
 	"github.com/npcomplete777/clickhouse-frontend/internal/controlstore/sqlite"
@@ -191,5 +192,93 @@ func TestLiveClickHouseEndToEndPipeline(t *testing.T) {
 	if len(traceDetail.Spans) != 3 || len(traceDetail.Logs) != 2 || len(traceDetail.Business) != 1 {
 		t.Fatalf("expected 3 spans, 2 logs, and 1 correlated ledger event, got spans=%d logs=%d biz=%d",
 			len(traceDetail.Spans), len(traceDetail.Logs), len(traceDetail.Business))
+	}
+
+	// 5. Regression: Raw SQL `SELECT *` on native ClickHouse 25.12 JSON column must preserve full JSON payload (never "{}")
+	rawSQLBody, _ := json.Marshal(map[string]any{
+		"dataset_id": "default-meridian-settlement-ledger",
+		"mode":       "sql",
+		"query":      "SELECT settled_at, context, labels FROM meridian.settlement_ledger LIMIT 3",
+	})
+	rawResp, err := http.Post(ts.URL+"/api/v1/query/execute", "application/json", bytes.NewReader(rawSQLBody))
+	if err != nil || rawResp.StatusCode != 200 {
+		t.Fatalf("raw SQL arrow execute failed: status=%v err=%v", rawResp.StatusCode, err)
+	}
+	rawArrow, err := ipc.NewReader(rawResp.Body)
+	if err != nil {
+		t.Fatalf("decode raw SQL arrow header: %v", err)
+	}
+	foundPop := false
+	for rawArrow.Next() {
+		rec := rawArrow.Record()
+		ctxCol := rec.Column(1).(*array.String)
+		for i := 0; i < ctxCol.Len(); i++ {
+			val := ctxCol.Value(i)
+			if strings.Contains(val, `"pop"`) && strings.Contains(val, `"tls"`) {
+				foundPop = true
+			}
+		}
+	}
+	rawResp.Body.Close()
+	if !foundPop {
+		t.Fatalf("raw SQL Arrow stream failed to preserve ClickHouse 25.12 native JSON column payload")
+	}
+
+	// 6. Regression: Multi-arg -If combinators & time-binned summarize + AST chip mutation + Cluster Vitals
+	aggBody, _ := json.Marshal(map[string]any{
+		"dataset_id": "default-meridian-settlement-ledger",
+		"mode":       "piped",
+		"query":      `settlement_ledger | where account_tier == "principal" | summarize timeouts = countIf(settlement_status == "rail_timeout"), timeout_usd = sumIf(amount_usd, settlement_status == "rail_timeout"), p99_ms = p99(latency_ms) by bin(settled_at, 15m)`,
+		"lookback":   "6h",
+	})
+	aggResp, err := http.Post(ts.URL+"/api/v1/query/execute", "application/json", bytes.NewReader(aggBody))
+	if err != nil || aggResp.StatusCode != 200 {
+		t.Fatalf("summarize -If arrow execute failed: status=%v err=%v", aggResp.StatusCode, err)
+	}
+	aggReader, err := ipc.NewReader(aggResp.Body)
+	if err != nil {
+		t.Fatalf("decode summarize arrow header: %v", err)
+	}
+	aggRows := int64(0)
+	for aggReader.Next() {
+		aggRows += aggReader.Record().NumRows()
+	}
+	aggResp.Body.Close()
+	if aggRows == 0 {
+		t.Fatalf("expected >0 time-binned summarize rows")
+	}
+
+	mutBody, _ := json.Marshal(map[string]any{
+		"query":          `runtime_logs | where service in ("rail-gateway", "arbiter-agent") and level == "ERROR" | limit 50`,
+		"remove_chip_id": "chip-1",
+	})
+	mutResp, err := http.Post(ts.URL+"/api/v1/query/mutate", "application/json", bytes.NewReader(mutBody))
+	if err != nil || mutResp.StatusCode != 200 {
+		t.Fatalf("mutate query failed: %v", err)
+	}
+	var mutOut struct {
+		Query string `json:"query"`
+	}
+	_ = json.NewDecoder(mutResp.Body).Decode(&mutOut)
+	mutResp.Body.Close()
+	if strings.Contains(mutOut.Query, "service in") || !strings.Contains(mutOut.Query, `level == "ERROR"`) {
+		t.Fatalf("unexpected mutated query: %s", mutOut.Query)
+	}
+
+	finResp, err := http.Get(ts.URL + "/api/v1/finops/snapshot?database=meridian")
+	if err != nil || finResp.StatusCode != 200 {
+		t.Fatalf("finops snapshot failed: %v", err)
+	}
+	var finOut struct {
+		Snapshot struct {
+			Vitals struct {
+				UptimeSeconds uint64 `json:"uptime_seconds"`
+			} `json:"vitals"`
+		} `json:"snapshot"`
+	}
+	_ = json.NewDecoder(finResp.Body).Decode(&finOut)
+	finResp.Body.Close()
+	if finOut.Snapshot.Vitals.UptimeSeconds == 0 {
+		t.Fatalf("expected live cluster vitals uptime_seconds > 0")
 	}
 }

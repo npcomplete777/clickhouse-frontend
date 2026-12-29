@@ -68,8 +68,8 @@ export const FinOpsMcpView: React.FC<FinOpsMcpViewProps> = ({ governance, onToas
 
   return (
     <div className="flex flex-col h-full bg-[#0f0f12] overflow-y-auto">
-      {/* Flush Architectural 4-Column Telemetry Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 border-b border-[#202026] bg-[#111115] divide-x divide-[#202026] shrink-0">
+      {/* Flush Architectural 5-Column Telemetry Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-5 border-b border-[#202026] bg-[#111115] divide-x divide-[#202026] shrink-0">
         <div className="px-4 py-3">
           <span className="micro-label block">compressed disk</span>
           <div className="text-lg font-mono font-semibold text-white mt-0.5">
@@ -85,18 +85,32 @@ export const FinOpsMcpView: React.FC<FinOpsMcpViewProps> = ({ governance, onToas
           <div className="text-lg font-mono font-semibold text-[#34d399] mt-0.5">
             {snapshot?.overall_compression || 1}×
           </div>
-          <span className="text-[11px] font-mono text-[#666672]">LZ4 + LowCardinality</span>
+          <span className="text-[11px] font-mono text-[#666672]">
+            {snapshot?.total_active_parts || 0} active parts
+          </span>
         </div>
 
         <div className="px-4 py-3">
-          <span className="micro-label block">active parts</span>
+          <span className="micro-label block">server memory</span>
           <div className="text-lg font-mono font-semibold text-white mt-0.5">
-            {snapshot?.total_active_parts || 0}
+            {formatBytes(snapshot?.vitals?.memory_tracking_bytes || 0)}
           </div>
-          <span className="text-[11px] font-mono text-[#666672]">system.parts (active=1)</span>
+          <span className="text-[11px] font-mono text-[#666672]">
+            mark cache {formatBytes(snapshot?.vitals?.mark_cache_bytes || 0)}
+          </span>
         </div>
 
-        <div className="px-4 py-3 flex items-center justify-between">
+        <div className="px-4 py-3">
+          <span className="micro-label block">runtime pool</span>
+          <div className="text-lg font-mono font-semibold text-white mt-0.5">
+            {snapshot?.running_processes?.length || 0} queries
+          </div>
+          <span className="text-[11px] font-mono text-[#666672]">
+            {snapshot?.vitals?.active_merges || 0} active merges
+          </span>
+        </div>
+
+        <div className="px-4 py-3 flex items-center justify-between col-span-2 lg:col-span-1">
           <div>
             <span className="micro-label block">recommended ddl</span>
             <div className="text-lg font-mono font-semibold text-[#e5a93c] mt-0.5">
@@ -113,6 +127,37 @@ export const FinOpsMcpView: React.FC<FinOpsMcpViewProps> = ({ governance, onToas
           </button>
         </div>
       </div>
+
+      {/* Live In-Flight system.processes Banner (shown whenever queries are active) */}
+      {snapshot?.running_processes && snapshot.running_processes.length > 0 && (
+        <div className="px-4 py-2.5 border-b border-[#202026] bg-[#141310] space-y-1.5 shrink-0">
+          <span className="micro-label block text-[#e5a93c]">
+            in-flight processes (system.processes)
+          </span>
+          {snapshot.running_processes.map((proc) => (
+            <div
+              key={proc.query_id}
+              className="flex items-center justify-between gap-3 text-xs font-mono bg-[#0d0d10] border border-[#26241d] rounded px-2.5 py-1.5"
+            >
+              <span className="text-[#ededf0] truncate flex-1">{proc.query_preview}</span>
+              <span className="text-[#8a8a96] shrink-0">
+                {proc.elapsed_ms}ms · {formatBytes(proc.read_bytes)} · mem {formatBytes(proc.memory_usage)}
+              </span>
+              <button
+                type="button"
+                onClick={async () => {
+                  await api.killQuery(proc.query_id);
+                  onToast(`Sent KILL QUERY for ${proc.query_id}`);
+                  loadFinOps();
+                }}
+                className="px-2 py-0.5 rounded bg-[#2c1618] border border-[#5c262a] text-[#f28b82] text-[11px] cursor-pointer shrink-0"
+              >
+                Kill
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Middle Split: MergeTree Part & Column Footprint | Projection & MV DDL */}
       <div className="grid grid-cols-1 xl:grid-cols-12 border-b border-[#202026] divide-y xl:divide-y-0 xl:divide-x divide-[#202026]">
@@ -257,35 +302,67 @@ export const FinOpsMcpView: React.FC<FinOpsMcpViewProps> = ({ governance, onToas
           </div>
         </div>
 
-        <div className="xl:col-span-6 p-4 space-y-2">
-          <span className="micro-label block">query governance audit log</span>
-          <div className="max-h-56 overflow-y-auto divide-y divide-[#18181e] text-[11.5px] font-mono">
-            {audits.slice(0, 14).map((a) => (
-              <div key={a.query_id} className="py-1.5 space-y-0.5">
-                <div className="flex items-center justify-between">
-                  <span className="inline-flex items-center gap-2">
+        <div className="xl:col-span-6 p-4 space-y-3">
+          {snapshot?.expensive_queries && snapshot.expensive_queries.length > 0 && (
+            <div className="space-y-1.5">
+              <span className="micro-label block">heaviest recent scans (system.query_log)</span>
+              <div className="max-h-36 overflow-y-auto divide-y divide-[#18181e] text-[11px] font-mono">
+                {snapshot.expensive_queries.slice(0, 6).map((q) => (
+                  <div key={q.query_id} className="py-1.5 flex items-center justify-between gap-2">
                     <span
-                      className="w-1.5 h-1.5 rounded-full"
-                      style={{
-                        backgroundColor:
-                          a.risk_level === 'optimal'
-                            ? '#34d399'
-                            : a.risk_level === 'elevated'
-                              ? '#e5a93c'
-                              : '#ef6461',
-                      }}
-                    />
-                    <span className="text-[#c8c8d0]">
-                      {a.team || 'root'}/{a.principal_id}
+                      className={`px-1.5 py-0.5 rounded text-[10px] shrink-0 ${
+                        q.efficiency_grade === 'A'
+                          ? 'bg-[#13261f] text-[#34d399]'
+                          : q.efficiency_grade === 'B'
+                            ? 'bg-[#1f2018] text-[#e5a93c]'
+                            : 'bg-[#281517] text-[#ef6461]'
+                      }`}
+                      title={`Scan ratio: ${q.rows_per_result} rows read per result row`}
+                    >
+                      {q.efficiency_grade}
                     </span>
-                  </span>
-                  <span className="text-[#666672]">
-                    {a.result_rows} rows · {formatBytes(a.estimated_bytes)} · {a.elapsed_ms}ms
-                  </span>
-                </div>
-                <div className="text-[#8a8a96] truncate">{a.input_query.replace(/\s+/g, ' ')}</div>
+                    <span className="text-[#b8b8c2] truncate flex-1" title={q.query_preview}>
+                      {q.query_preview}
+                    </span>
+                    <span className="text-[#666672] shrink-0">
+                      {formatBytes(q.read_bytes)} · {q.duration_ms}ms
+                    </span>
+                  </div>
+                ))}
               </div>
-            ))}
+            </div>
+          )}
+
+          <div className="space-y-1.5">
+            <span className="micro-label block">control-plane governance audit log</span>
+            <div className="max-h-40 overflow-y-auto divide-y divide-[#18181e] text-[11.5px] font-mono">
+              {audits.slice(0, 12).map((a) => (
+                <div key={a.query_id} className="py-1.5 space-y-0.5">
+                  <div className="flex items-center justify-between">
+                    <span className="inline-flex items-center gap-2">
+                      <span
+                        className="w-1.5 h-1.5 rounded-full"
+                        style={{
+                          backgroundColor:
+                            a.risk_level === 'optimal'
+                              ? '#34d399'
+                              : a.risk_level === 'elevated'
+                                ? '#e5a93c'
+                                : '#ef6461',
+                        }}
+                      />
+                      <span className="text-[#c8c8d0]">
+                        {a.team || 'root'}/{a.principal_id}
+                      </span>
+                    </span>
+                    <span className="text-[#666672]">
+                      {a.result_rows} rows · {formatBytes(a.estimated_bytes)} · {a.elapsed_ms}ms
+                    </span>
+                  </div>
+                  <div className="text-[#8a8a96] truncate">{a.input_query.replace(/\s+/g, ' ')}</div>
+                </div>
+              ))}
+            </div>
           </div>
         </div>
       </div>

@@ -1,4 +1,4 @@
-import React, { useMemo, useRef } from 'react';
+import React, { useMemo } from 'react';
 
 interface QueryEditorProps {
   value: string;
@@ -26,6 +26,9 @@ const STAGE_WORDS = new Set([
   'or',
   'not',
   'in',
+  'is',
+  'null',
+  'empty',
   'contains',
   'startswith',
   'from',
@@ -41,11 +44,20 @@ const STAGE_WORDS = new Set([
 
 const FUNC_WORDS = new Set([
   'count',
+  'countif',
   'sum',
+  'sumif',
   'avg',
+  'avgif',
   'min',
   'max',
   'uniq',
+  'uniqif',
+  'count_distinct',
+  'stddev',
+  'stddevpop',
+  'argmax',
+  'argmin',
   'p50',
   'p90',
   'p95',
@@ -62,7 +74,11 @@ const FUNC_WORDS = new Set([
   'coalesce',
 ]);
 
-function highlightLine(line: string): React.ReactNode[] {
+function highlightLine(line: string): React.ReactNode {
+  if (line.length === 0) {
+    // Preserve exact 21px line height on empty lines so <pre> matches <textarea> line-for-line
+    return '\u200B';
+  }
   const nodes: React.ReactNode[] = [];
   const tokenRegex =
     /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\||==|!=|>=|<=|=~|!~|[=><()]|\b\d+(?:\.\d+)?(?:ms|s|m|h|d|w)?\b|\b[A-Za-z_][A-Za-z0-9_.]*\b|\s+|.)/g;
@@ -122,8 +138,11 @@ function highlightLine(line: string): React.ReactNode[] {
 }
 
 /**
- * QueryEditor provides a crisp guttered, syntax-highlighted Piped QL & ClickHouse SQL
- * surface with zero external Monaco weight.
+ * QueryEditor uses a single shared outer scroll container wrapping both the gutter
+ * and an intrinsic-height `<pre>` + `overflow-hidden` `<textarea>` overlay.
+ * Because neither `<pre>` nor `<textarea>` ever mounts its own scrollbar, their
+ * content boxes share identical pixel width (zero wrap/caret drift) while staying
+ * bounded to max-h-[168px] even on 30-line Raw SQL queries.
  */
 export const QueryEditor: React.FC<QueryEditorProps> = ({
   value,
@@ -131,28 +150,26 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({
   onExecute,
   placeholder,
 }) => {
-  const preRef = useRef<HTMLPreElement | null>(null);
   const lines = useMemo(() => value.split('\n'), [value]);
-  const rowCount = Math.max(3, Math.min(lines.length, 9));
+  const visualLineCount = Math.max(lines.length, 3);
 
   return (
-    <div className="flex items-stretch bg-[#0b0b0e] font-mono text-[12.5px] leading-[21px]">
+    <div className="max-h-[168px] overflow-y-auto flex items-stretch bg-[#0b0b0e] font-mono text-[12.5px] leading-[21px]">
       {/* Line Number Gutter */}
       <div
         aria-hidden="true"
         className="select-none py-2.5 px-2.5 text-right bg-[#0e0e12] border-r border-[#1c1c22] text-[#52525e] text-[11px] leading-[21px] shrink-0"
       >
-        {Array.from({ length: Math.max(lines.length, 3) }, (_, i) => (
+        {Array.from({ length: visualLineCount }, (_, i) => (
           <div key={i}>{String(i + 1).padStart(2, '0')}</div>
         ))}
       </div>
 
-      {/* Synchronized Highlight Layer + Transparent Native Caret Textarea */}
-      <div className="relative flex-1 min-w-0 overflow-hidden">
+      {/* Zero-Drift Intrinsic Overlay */}
+      <div className="relative flex-1 min-w-0">
         <pre
-          ref={preRef}
           aria-hidden="true"
-          className="pointer-events-none m-0 py-2.5 px-3 whitespace-pre-wrap break-words font-mono text-[12.5px] leading-[21px] overflow-hidden"
+          className="pointer-events-none m-0 py-2.5 px-3 min-h-[84px] whitespace-pre-wrap break-words font-mono text-[12.5px] leading-[21px]"
         >
           {value ? (
             lines.map((line, i) => (
@@ -167,24 +184,18 @@ export const QueryEditor: React.FC<QueryEditorProps> = ({
 
         <textarea
           value={value}
-          rows={rowCount}
           spellCheck={false}
           autoCapitalize="off"
           autoComplete="off"
           autoCorrect="off"
           onChange={(e) => onChange(e.target.value)}
-          onScroll={(e) => {
-            if (preRef.current) {
-              preRef.current.scrollTop = e.currentTarget.scrollTop;
-            }
-          }}
           onKeyDown={(e) => {
             if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
               e.preventDefault();
               onExecute();
             }
           }}
-          className="code-font absolute inset-0 w-full h-full m-0 py-2.5 px-3 bg-transparent text-transparent caret-[#e5a93c] resize-none focus:outline-none whitespace-pre-wrap break-words font-mono text-[12.5px] leading-[21px]"
+          className="code-font absolute inset-0 w-full h-full overflow-hidden m-0 py-2.5 px-3 bg-transparent text-transparent caret-[#e5a93c] resize-none focus:outline-none whitespace-pre-wrap break-words font-mono text-[12.5px] leading-[21px]"
         />
       </div>
     </div>

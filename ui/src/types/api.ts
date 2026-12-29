@@ -242,6 +242,22 @@ export interface BubbleUpResult {
 }
 
 export interface FinOpsSnapshot {
+  vitals?: {
+    uptime_seconds: number;
+    memory_tracking_bytes: number;
+    active_queries: number;
+    active_merges: number;
+    mark_cache_bytes: number;
+  };
+  running_processes?: {
+    query_id: string;
+    user: string;
+    elapsed_ms: number;
+    read_rows: number;
+    read_bytes: number;
+    memory_usage: number;
+    query_preview: string;
+  }[];
   total_compressed_bytes: number;
   total_uncompressed_bytes: number;
   overall_compression: number;

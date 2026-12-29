@@ -64,12 +64,34 @@ type DDLRecommendation struct {
 	DDL              string `json:"ddl"`
 }
 
-// Snapshot bundles cluster storage, column bloat, query attribution, and MV recommendations.
+// RunningProcess represents a live in-flight query from system.processes.
+type RunningProcess struct {
+	QueryID      string `json:"query_id"`
+	User         string `json:"user"`
+	ElapsedMs    uint64 `json:"elapsed_ms"`
+	ReadRows     uint64 `json:"read_rows"`
+	ReadBytes    uint64 `json:"read_bytes"`
+	MemoryUsage  uint64 `json:"memory_usage"`
+	QueryPreview string `json:"query_preview"`
+}
+
+// ClusterVitals captures real-time ClickHouse runtime telemetry from system.metrics & system.merges.
+type ClusterVitals struct {
+	UptimeSeconds       uint64 `json:"uptime_seconds"`
+	MemoryTrackingBytes uint64 `json:"memory_tracking_bytes"`
+	ActiveQueries       uint64 `json:"active_queries"`
+	ActiveMerges        uint64 `json:"active_merges"`
+	MarkCacheBytes      uint64 `json:"mark_cache_bytes"`
+}
+
+// Snapshot bundles cluster storage, column bloat, query attribution, live processes, and MV recommendations.
 type Snapshot struct {
+	Vitals                 ClusterVitals        `json:"vitals"`
 	TotalCompressedBytes   uint64               `json:"total_compressed_bytes"`
 	TotalUncompressedBytes uint64               `json:"total_uncompressed_bytes"`
 	OverallCompression     float64              `json:"overall_compression"`
 	TotalActiveParts       uint64               `json:"total_active_parts"`
+	RunningProcesses       []RunningProcess     `json:"running_processes"`
 	Tables                 []TableStorageHealth `json:"tables"`
 	TopColumns             []ColumnFootprint    `json:"top_columns"`
 	ExpensiveQueries       []ExpensiveQuery     `json:"expensive_queries"`
@@ -85,6 +107,53 @@ func InspectCluster(ctx context.Context, conn storage.EngineConn, dbFilter strin
 
 	snap := &Snapshot{}
 	limits := storage.DefaultExecutionLimits(true)
+
+	// 0. Live Cluster Vitals & In-Flight Processes (system.metrics, system.asynchronous_metrics, system.processes)
+	vitalsSQL := `
+		SELECT
+			toUInt64(uptime()) AS uptime_sec,
+			toUInt64(coalesce((SELECT value FROM system.metrics WHERE metric = 'MemoryTracking' LIMIT 1), 0)) AS mem_tracking,
+			toUInt64(coalesce((SELECT value FROM system.metrics WHERE metric = 'Query' LIMIT 1), 0)) AS active_queries,
+			toUInt64(coalesce((SELECT count() FROM system.merges), 0)) AS active_merges,
+			toUInt64(coalesce((SELECT value FROM system.asynchronous_metrics WHERE metric = 'MarkCacheBytes' LIMIT 1), 0)) AS mark_cache
+	`
+	if vRows, _, vErr := conn.QueryJSONRows(ctx, storage.QueryExecutionRequest{SQL: vitalsSQL, Limits: limits}); vErr == nil && len(vRows) > 0 {
+		snap.Vitals = ClusterVitals{
+			UptimeSeconds:       asU64(vRows[0]["uptime_sec"]),
+			MemoryTrackingBytes: asU64(vRows[0]["mem_tracking"]),
+			ActiveQueries:       asU64(vRows[0]["active_queries"]),
+			ActiveMerges:        asU64(vRows[0]["active_merges"]),
+			MarkCacheBytes:      asU64(vRows[0]["mark_cache"]),
+		}
+	}
+
+	procSQL := `
+		SELECT
+			query_id,
+			user,
+			toUInt64(elapsed * 1000) AS elapsed_ms,
+			toUInt64(read_rows) AS read_rows,
+			toUInt64(read_bytes) AS read_bytes,
+			toUInt64(greatest(memory_usage, 0)) AS memory_usage,
+			substring(replaceRegexpAll(query, '\\s+', ' '), 1, 200) AS query_preview
+		FROM system.processes
+		WHERE query NOT LIKE '%system.processes%'
+		ORDER BY elapsed DESC
+		LIMIT 20
+	`
+	if pRows, _, pErr := conn.QueryJSONRows(ctx, storage.QueryExecutionRequest{SQL: procSQL, Limits: limits}); pErr == nil {
+		for _, r := range pRows {
+			snap.RunningProcesses = append(snap.RunningProcesses, RunningProcess{
+				QueryID:      fmt.Sprint(r["query_id"]),
+				User:         fmt.Sprint(r["user"]),
+				ElapsedMs:    asU64(r["elapsed_ms"]),
+				ReadRows:     asU64(r["read_rows"]),
+				ReadBytes:    asU64(r["read_bytes"]),
+				MemoryUsage:  asU64(r["memory_usage"]),
+				QueryPreview: fmt.Sprint(r["query_preview"]),
+			})
+		}
+	}
 
 	dbPredicate := "p.database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema')"
 	colDbPredicate := "database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema')"

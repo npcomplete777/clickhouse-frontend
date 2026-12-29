@@ -23,17 +23,18 @@ export interface ColumnFacetSummary {
 
 /**
  * ArrowColumnStore wraps an Apache Arrow IPC Table in columnar typed vectors
- * so 10,000–100,000+ rows render via window virtualization without materializing
- * massive JS object arrays or triggering React GC pauses.
+ * and retains the raw IPC buffer for zero-round-trip .arrow / CSV / NDJSON export.
  */
 export class ArrowColumnStore {
   readonly table: Table;
+  readonly rawIPC: ArrayBuffer;
   readonly numRows: number;
   readonly columns: ArrowColumnInfo[];
   private readonly vectors: (Vector | null)[];
 
-  constructor(table: Table) {
+  constructor(table: Table, rawIPC: ArrayBuffer) {
     this.table = table;
+    this.rawIPC = rawIPC;
     this.numRows = table.numRows;
     this.columns = table.schema.fields.map((f) => {
       const chType = f.metadata.get('ch_type') || String(f.type);
@@ -64,19 +65,13 @@ export class ArrowColumnStore {
 
   static fromIPCBuffer(buf: ArrayBuffer): ArrowColumnStore {
     const tbl = tableFromIPC(new Uint8Array(buf));
-    return new ArrowColumnStore(tbl);
+    return new ArrowColumnStore(tbl, buf);
   }
 
   getValue(rowIndex: number, colIndex: number): unknown {
     const vec = this.vectors[colIndex];
     if (!vec) return null;
     return vec.get(rowIndex);
-  }
-
-  getByName(rowIndex: number, colName: string): unknown {
-    const idx = this.columns.findIndex((c) => c.name === colName);
-    if (idx === -1) return undefined;
-    return this.getValue(rowIndex, idx);
   }
 
   getRowObject(rowIndex: number): Record<string, unknown> {
@@ -106,8 +101,7 @@ export class ArrowColumnStore {
     if (col.isTimestamp) {
       const ms = typeof raw === 'number' ? raw : Number(raw);
       if (!Number.isNaN(ms) && ms > 0) {
-        const d = new Date(ms);
-        return d.toISOString().replace('T', ' ').replace('Z', '');
+        return new Date(ms).toISOString().replace('T', ' ').replace('Z', '');
       }
     }
     if (col.isNumeric && typeof raw === 'number') {
@@ -117,7 +111,43 @@ export class ArrowColumnStore {
     return String(raw);
   }
 
-  computeFacets(candidateFields: { field: string; badge: string }[], maxSample = 5000): ColumnFacetSummary[] {
+  toCSV(): string {
+    const escapeCSV = (val: string): string => {
+      if (val.includes('"') || val.includes(',') || val.includes('\n') || val.includes('\r')) {
+        return `"${val.replace(/"/g, '""')}"`;
+      }
+      return val;
+    };
+    const lines: string[] = [this.columns.map((c) => escapeCSV(c.name)).join(',')];
+    for (let r = 0; r < this.numRows; r++) {
+      const rowCells: string[] = [];
+      for (let c = 0; c < this.columns.length; c++) {
+        const raw = this.getValue(r, c);
+        if (raw === null || raw === undefined) {
+          rowCells.push('');
+        } else if (this.columns[c].isTimestamp && typeof raw === 'number') {
+          rowCells.push(escapeCSV(new Date(raw).toISOString()));
+        } else {
+          rowCells.push(escapeCSV(String(raw)));
+        }
+      }
+      lines.push(rowCells.join(','));
+    }
+    return lines.join('\n');
+  }
+
+  toNDJSON(): string {
+    const lines: string[] = [];
+    for (let r = 0; r < this.numRows; r++) {
+      lines.push(JSON.stringify(this.getRowObject(r)));
+    }
+    return lines.join('\n');
+  }
+
+  computeFacets(
+    candidateFields: { field: string; badge: string }[],
+    maxSample = 5000,
+  ): ColumnFacetSummary[] {
     if (this.numRows === 0) return [];
     const sampleCount = Math.min(this.numRows, maxSample);
     const results: ColumnFacetSummary[] = [];
@@ -157,13 +187,40 @@ export class ArrowColumnStore {
   }
 }
 
-/**
- * Bi-Directional Piped AST string helpers so clicking visual pills, facets,
- * or JSON subpath filters inserts clean `| where ...` stages right after the source table.
- */
-export function appendPipedFilter(query: string, field: string, op: string, rawVal: string | number): string {
+export function triggerBrowserDownload(blobParts: BlobPart[], mimeType: string, filename: string) {
+  const blob = new Blob(blobParts, { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function appendPipedFilter(
+  query: string,
+  field: string,
+  op: string,
+  rawVal: string | number,
+): string {
+  if (op === 'is null' || op === 'is not null') {
+    const clause = `| where ${field} ${op}`;
+    const lines = query
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    lines.splice(Math.min(1, lines.length), 0, clause);
+    return lines.join('\n');
+  }
+
   const formattedVal =
-    typeof rawVal === 'number' || (typeof rawVal === 'string' && /^-?\d+(\.\d+)?$/.test(rawVal) && op !== '==' && op !== '!=')
+    typeof rawVal === 'number' ||
+    (typeof rawVal === 'string' &&
+      /^-?\d+(\.\d+)?$/.test(rawVal) &&
+      op !== '==' &&
+      op !== '!=')
       ? String(rawVal)
       : JSON.stringify(String(rawVal));
 
@@ -173,47 +230,14 @@ export function appendPipedFilter(query: string, field: string, op: string, rawV
     .map((l) => l.trim())
     .filter(Boolean);
 
-  if (lines.length === 0) {
-    return clause;
-  }
+  if (lines.length === 0) return clause;
 
-  // Insert right after source table or existing `| where` lines so filter stages stay grouped cleanly
-  let insertIdx = 1;
-  if (lines[0].startsWith('|')) {
-    insertIdx = 0;
-  }
+  let insertIdx = lines[0].startsWith('|') ? 0 : 1;
   while (insertIdx < lines.length && lines[insertIdx].toLowerCase().startsWith('| where ')) {
     insertIdx++;
   }
   lines.splice(insertIdx, 0, clause);
   return lines.join('\n');
-}
-
-export function removePipedChip(query: string, field: string, op: string, value: string): string {
-  const lines = query.split('\n');
-  const needleQuoted = `${field} ${op} ${JSON.stringify(value)}`;
-  const needleNum = `${field} ${op} ${value}`;
-
-  const updated: string[] = [];
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed.toLowerCase().startsWith('| where ')) {
-      let expr = trimmed.slice('| where '.length).trim();
-      if (expr === needleQuoted || expr === needleNum) {
-        continue; // Drop whole single-clause where line
-      }
-      // Remove from compound `and` clause
-      const parts = expr.split(/\s+and\s+/i).filter((p) => {
-        const pt = p.trim();
-        return pt !== needleQuoted && pt !== needleNum;
-      });
-      if (parts.length === 0) continue;
-      updated.push(`| where ${parts.join(' and ')}`);
-    } else {
-      updated.push(line);
-    }
-  }
-  return updated.join('\n');
 }
 
 export function formatBytes(bytes: number): string {

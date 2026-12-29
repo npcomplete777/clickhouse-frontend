@@ -11,7 +11,7 @@ const (
 	ModePromQL QueryMode = "promql"
 )
 
-// QueryInput represents a bi-directional query payload from the Explorer UI or MCP agent.
+// QueryInput represents a bi-directional query payload from the Workbench UI or MCP agent.
 type QueryInput struct {
 	Mode      QueryMode    `json:"mode"`
 	Query     string       `json:"query"`
@@ -25,7 +25,7 @@ type QueryInput struct {
 type FilterChip struct {
 	ID      string   `json:"id"`
 	Field   string   `json:"field"`
-	Op      string   `json:"op"` // "==", "!=", ">", ">=", "<", "<=", "contains", "!contains", "startsWith", "in"
+	Op      string   `json:"op"` // "==", "!=", ">", ">=", "<", "<=", "contains", "!contains", "startsWith", "in", "is null", "is not null"
 	Value   string   `json:"value"`
 	Values  []string `json:"values,omitempty"`
 	Enabled bool     `json:"enabled"`
@@ -88,9 +88,9 @@ type SummarizeStage struct {
 
 type AggSpec struct {
 	Alias    string  `json:"alias"`
-	Func     string  `json:"func"`               // count, sum, avg, min, max, uniq, quantile, p50, p90, p95, p99, topK
+	Func     string  `json:"func"`               // count, countIf, sum, sumIf, avg, avgIf, min, max, uniq, count_distinct, quantile, p50, p90, p95, p99, argMax, argMin
 	Quantile float64 `json:"quantile,omitempty"` // e.g. 0.99 for quantile(0.99)(col)
-	Arg      *Expr   `json:"arg,omitempty"`
+	Args     []Expr  `json:"args,omitempty"`
 }
 
 type GroupSpec struct {
@@ -120,7 +120,7 @@ const (
 	ExprString   ExprKind = "string"
 	ExprNumber   ExprKind = "number"
 	ExprBool     ExprKind = "bool"
-	ExprDuration ExprKind = "duration" // e.g. 1h, 15m, 30s
+	ExprDuration ExprKind = "duration"
 	ExprBinary   ExprKind = "binary"
 	ExprUnary    ExprKind = "unary"
 	ExprIn       ExprKind = "in"

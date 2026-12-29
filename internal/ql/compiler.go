@@ -24,11 +24,11 @@ type CompileResult struct {
 
 // CompileContext supplies schema, semantic lens, time bounds, and governance policy to the compiler.
 type CompileContext struct {
-	Lens      *semantic.DatasetLens
-	Physical  *storage.TablePhysicalMeta
-	Policy    plugin.PolicyMutation
-	StartTime time.Time
-	EndTime   time.Time
+	Lens         *semantic.DatasetLens
+	Physical     *storage.TablePhysicalMeta
+	Policy       plugin.PolicyMutation
+	StartTime    time.Time
+	EndTime      time.Time
 	DefaultLimit int
 }
 
@@ -56,12 +56,10 @@ func compileRawSQL(input QueryInput, cctx CompileContext) (*CompileResult, error
 	}
 
 	var rewrites []string
-	// Expand $__timeFilter(col) macro if present
 	if !cctx.StartTime.IsZero() && !cctx.EndTime.IsZero() {
 		raw, rewrites = expandSQLMacros(raw, cctx.StartTime, cctx.EndTime, rewrites)
 	}
 
-	// Enforce EE row-level RBAC predicates on raw SQL by wrapping in a governed subquery if required
 	if len(cctx.Policy.MandatoryPredicates) > 0 {
 		var preds []string
 		for _, p := range cctx.Policy.MandatoryPredicates {
@@ -71,9 +69,13 @@ func compileRawSQL(input QueryInput, cctx CompileContext) (*CompileResult, error
 		rewrites = append(rewrites, "Wrapped raw SQL with mandatory row-level governance policy")
 	}
 
+	upper := strings.ToUpper(raw)
+	hasAgg := strings.Contains(upper, "GROUP BY") || strings.Contains(upper, "COUNT(") || strings.Contains(upper, "QUANTILE")
+
 	return &CompileResult{
 		SQL:             raw,
 		AppliedRewrites: rewrites,
+		HasAggregation:  hasAgg,
 	}, nil
 }
 
@@ -120,8 +122,6 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 		return nil, err
 	}
 
-	// Append any extra enabled visual chips that aren't already in the query text
-	// (Note: when the UI uses chips, it passes the canonical query text; if extra chips are passed separately, handle cleanly)
 	chips := ExtractChips(ast)
 
 	dbName, tableName := resolveTableRef(ast.Source, cctx.Lens, cctx.Physical)
@@ -152,7 +152,7 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 
 	isMergeTree := cctx.Physical != nil && strings.Contains(cctx.Physical.Engine, "MergeTree")
 
-	// 1. Inject mandatory EE RBAC row-level policy predicates first
+	// 1. Inject mandatory EE RBAC row-level policy predicates
 	for _, mp := range cctx.Policy.MandatoryPredicates {
 		predSQL := compilePolicyPredicate(mp)
 		if isMergeTree && isPrewhereEligibleField(mp.Field, colIndex) {
@@ -229,6 +229,7 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 	// 4. Build SELECT list
 	var selectCols []string
 	var groupByCols []string
+	timeBucketAlias := ""
 
 	if summarizeStage != nil {
 		for _, g := range summarizeStage.By {
@@ -242,6 +243,7 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 				if alias == "" {
 					alias = "time_bucket"
 				}
+				timeBucketAlias = alias
 				selectCols = append(selectCols, fmt.Sprintf("toStartOfInterval(%s, INTERVAL %d SECOND) AS %s", gExpr, sec, quoteIdent(alias)))
 				groupByCols = append(groupByCols, quoteIdent(alias))
 			} else if g.Alias != "" {
@@ -279,8 +281,6 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 			}
 		}
 	} else {
-		// Default column projection: project explicit physical columns (wrapping native JSON via toJSONString
-		// and masking any EE redacted columns) so schema discovery and Arrow streaming are 100% deterministic.
 		if cctx.Physical != nil && len(cctx.Physical.Columns) > 0 {
 			for _, col := range cctx.Physical.Columns {
 				if redacted[strings.ToLower(col.Name)] {
@@ -319,7 +319,7 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 		sqlBuilder.WriteString(strings.Join(groupByCols, ", "))
 	}
 
-	// 6. ORDER BY
+	// 6. ORDER BY (including smart defaults for summarize rollups!)
 	if sortStage != nil && len(sortStage.Order) > 0 {
 		var orders []string
 		for _, o := range sortStage.Order {
@@ -331,7 +331,13 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 		}
 		sqlBuilder.WriteString("\nORDER BY ")
 		sqlBuilder.WriteString(strings.Join(orders, ", "))
-	} else if summarizeStage == nil && tsCol != "" {
+	} else if summarizeStage != nil {
+		if timeBucketAlias != "" {
+			sqlBuilder.WriteString(fmt.Sprintf("\nORDER BY %s ASC", quoteIdent(timeBucketAlias)))
+		} else if len(summarizeStage.Aggs) > 0 && summarizeStage.Aggs[0].Alias != "" && len(groupByCols) > 0 {
+			sqlBuilder.WriteString(fmt.Sprintf("\nORDER BY %s DESC", quoteIdent(summarizeStage.Aggs[0].Alias)))
+		}
+	} else if tsCol != "" {
 		sqlBuilder.WriteString(fmt.Sprintf("\nORDER BY %s DESC", quoteIdent(tsCol)))
 	}
 
@@ -348,9 +354,9 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 	}
 	sqlBuilder.WriteString(fmt.Sprintf("\nLIMIT %d", limitCount))
 
-	// 8. Synthesize companion histogram SQL when dataset is time-indexed
+	// 8. Companion histogram SQL when dataset is time-indexed and not already aggregated
 	histSQL := ""
-	if tsCol != "" {
+	if tsCol != "" && summarizeStage == nil {
 		histSQL = buildHistogramSQL(fullTable, tsCol, cctx, prewhereClauses, whereClauses)
 	}
 
@@ -412,7 +418,6 @@ func computeHistogramStepSeconds(start, end time.Time) int {
 	if dur <= 0 {
 		return 60
 	}
-	// Aim for ~60 buckets across the selected time window
 	sec := int(dur.Seconds()) / 60
 	switch {
 	case sec <= 1:
@@ -437,35 +442,37 @@ func computeHistogramStepSeconds(start, end time.Time) int {
 }
 
 func compileAgg(ag AggSpec, cctx CompileContext, colIndex map[string]storage.ColumnPhysicalMeta, extendExprs map[string]string) string {
-	argSQL := ""
-	if ag.Arg != nil {
-		argSQL, _ = compileNumericOrRawExpr(*ag.Arg, cctx, colIndex, extendExprs, ag.Func)
+	var compiledArgs []string
+	for idx, argExpr := range ag.Args {
+		// Only coerce the first value argument of numeric aggregations (not boolean filter conditions in sumIf/avgIf!)
+		fnHint := ""
+		if idx == 0 {
+			fnHint = strings.ToLower(ag.Func)
+		}
+		aSQL, _ := compileNumericOrRawExpr(argExpr, cctx, colIndex, extendExprs, fnHint)
+		compiledArgs = append(compiledArgs, aSQL)
 	}
+	joined := strings.Join(compiledArgs, ", ")
+
 	switch ag.Func {
 	case "count":
-		if argSQL != "" {
-			return fmt.Sprintf("count(%s)", argSQL)
+		if joined != "" {
+			return fmt.Sprintf("count(%s)", joined)
 		}
 		return "count()"
-	case "sum", "avg", "min", "max", "uniq":
-		return fmt.Sprintf("%s(%s)", ag.Func, argSQL)
 	case "quantile", "quantiletdigest":
 		q := ag.Quantile
 		if q <= 0 || q >= 1 {
 			q = 0.99
 		}
-		return fmt.Sprintf("quantileTDigest(%g)(%s)", q, argSQL)
+		return fmt.Sprintf("quantileTDigest(%g)(%s)", q, joined)
 	default:
-		if argSQL != "" {
-			return fmt.Sprintf("%s(%s)", ag.Func, argSQL)
-		}
-		return fmt.Sprintf("%s()", ag.Func)
+		return fmt.Sprintf("%s(%s)", ag.Func, joined)
 	}
 }
 
 func compileNumericOrRawExpr(e Expr, cctx CompileContext, colIndex map[string]storage.ColumnPhysicalMeta, extendExprs map[string]string, fn string) (string, bool) {
-	// If aggregating sum/avg/quantile over a dynamic Map/JSON attribute string, auto-cast via toFloat64OrZero
-	needsNum := fn == "sum" || fn == "avg" || fn == "quantile" || fn == "quantiletdigest"
+	needsNum := fn == "sum" || fn == "sumif" || fn == "avg" || fn == "avgif" || fn == "quantile" || fn == "quantiletdigest" || fn == "stddevpop"
 	if needsNum && e.Kind == ExprIdent {
 		if _, isDirect := colIndex[e.Ident]; !isDirect {
 			rawExpr, _ := resolveIdent(e.Ident, cctx, colIndex, extendExprs, true)
@@ -482,7 +489,6 @@ func splitConjuncts(e Expr) []Expr {
 	return []Expr{e}
 }
 
-// compileExpr returns the compiled ClickHouse SQL expression and whether the predicate is eligible for PREWHERE promotion.
 func compileExpr(e Expr, cctx CompileContext, colIndex map[string]storage.ColumnPhysicalMeta, extendExprs map[string]string) (string, bool) {
 	switch e.Kind {
 	case ExprIdent:
@@ -508,11 +514,17 @@ func compileExpr(e Expr, cctx CompileContext, colIndex map[string]storage.Column
 		return fmt.Sprintf("INTERVAL %d SECOND", sec), false
 
 	case ExprUnary:
-		sub, _ := compileExpr(*e.Left, cctx, colIndex, extendExprs)
-		if e.Op == "not" {
-			return fmt.Sprintf("NOT (%s)", sub), false
+		sub, subPre := compileExpr(*e.Left, cctx, colIndex, extendExprs)
+		switch e.Op {
+		case "is null":
+			return fmt.Sprintf("(%s IS NULL OR toString(%s) = '')", sub, sub), subPre
+		case "is not null":
+			return fmt.Sprintf("(%s IS NOT NULL AND toString(%s) != '')", sub, sub), subPre
+		case "not":
+			return fmt.Sprintf("NOT (%s)", sub), subPre
+		default:
+			return fmt.Sprintf("%s(%s)", e.Op, sub), false
 		}
-		return fmt.Sprintf("%s(%s)", e.Op, sub), false
 
 	case ExprIn:
 		lhs, lhsPre := compileExpr(*e.Left, cctx, colIndex, extendExprs)
@@ -536,7 +548,6 @@ func compileExpr(e Expr, cctx CompileContext, colIndex map[string]storage.Column
 		return fmt.Sprintf("%s(%s)", e.Func, strings.Join(args, ", ")), false
 
 	case ExprBinary:
-		// Check if comparing dynamic attribute against a numeric literal (e.g. attributes.http.status_code >= 500)
 		wantNumericLHS := e.Right != nil && e.Right.Kind == ExprNumber
 		var lhs string
 		var lhsPre bool
@@ -545,7 +556,7 @@ func compileExpr(e Expr, cctx CompileContext, colIndex map[string]storage.Column
 		} else {
 			lhs, lhsPre = compileExpr(*e.Left, cctx, colIndex, extendExprs)
 		}
-		rhs, _ := compileExpr(*e.Right, cctx, colIndex, extendExprs)
+		rhs, rhsPre := compileExpr(*e.Right, cctx, colIndex, extendExprs)
 
 		switch e.Op {
 		case "==":
@@ -553,7 +564,7 @@ func compileExpr(e Expr, cctx CompileContext, colIndex map[string]storage.Column
 		case "!=":
 			return fmt.Sprintf("%s != %s", lhs, rhs), lhsPre && isLiteralExpr(*e.Right)
 		case ">", ">=", "<", "<=":
-			return fmt.Sprintf("%s %s %s", lhs, e.Op, rhs), lhsPre && (isLiteralExpr(*e.Right) || e.Right.Kind == ExprBinary)
+			return fmt.Sprintf("%s %s %s", lhs, e.Op, rhs), lhsPre && (isLiteralExpr(*e.Right) || e.Right.Kind == ExprBinary || e.Right.Kind == ExprCall)
 		case "contains":
 			return fmt.Sprintf("positionCaseInsensitive(toString(%s), %s) > 0", lhs, rhs), false
 		case "!contains":
@@ -567,9 +578,9 @@ func compileExpr(e Expr, cctx CompileContext, colIndex map[string]storage.Column
 		case "!~":
 			return fmt.Sprintf("NOT match(toString(%s), %s)", lhs, rhs), false
 		case "and":
-			return fmt.Sprintf("(%s AND %s)", lhs, rhs), false
+			return fmt.Sprintf("(%s AND %s)", lhs, rhs), lhsPre && rhsPre
 		case "or":
-			return fmt.Sprintf("(%s OR %s)", lhs, rhs), false
+			return fmt.Sprintf("(%s OR %s)", lhs, rhs), lhsPre && rhsPre
 		default:
 			return fmt.Sprintf("(%s %s %s)", lhs, e.Op, rhs), false
 		}
@@ -582,20 +593,15 @@ func resolveIdent(ident string, cctx CompileContext, colIndex map[string]storage
 		return ext, false
 	}
 
-	// Direct physical column match
 	if col, ok := colIndex[ident]; ok {
 		return quoteIdent(col.Name), isPrewhereEligibleColumn(col)
 	}
-	// Case-insensitive physical column fallback
 	for _, col := range colIndex {
 		if strings.EqualFold(col.Name, ident) {
 			return quoteIdent(col.Name), isPrewhereEligibleColumn(col)
 		}
 	}
 
-	// Dynamic attribute path extraction via SemanticLens AttributeBags!
-	// Supports both explicit bag prefix (e.g. `SpanAttributes.gen_ai.request.model` or `metadata.gateway_region`)
-	// and shorthand `attributes.<key>` / `attr.<key>` binding to the primary AttributeBag.
 	if strings.Contains(ident, ".") && cctx.Lens != nil && len(cctx.Lens.AttributeBags) > 0 {
 		parts := strings.SplitN(ident, ".", 2)
 		prefix := parts[0]
@@ -619,7 +625,6 @@ func resolveIdent(ident string, cctx CompileContext, colIndex map[string]storage
 		}
 	}
 
-	// Also check if prefix matches a physical JSON or Map column even without an explicit lens bag
 	if strings.Contains(ident, ".") {
 		parts := strings.SplitN(ident, ".", 2)
 		if col, ok := colIndex[parts[0]]; ok {
@@ -638,7 +643,6 @@ func resolveIdent(ident string, cctx CompileContext, colIndex map[string]storage
 func compileAttributeAccess(bag semantic.AttributeBag, keyPath string, numericHint bool) string {
 	switch bag.Storage {
 	case semantic.StorageNativeJSON:
-		// Native ClickHouse JSON column supports direct subcolumn path traversal: col.a.b
 		var safeSegs []string
 		for _, seg := range strings.Split(keyPath, ".") {
 			safeSegs = append(safeSegs, quoteIdentIfSpecial(seg))
@@ -656,7 +660,7 @@ func compileAttributeAccess(bag semantic.AttributeBag, keyPath string, numericHi
 		}
 		return access
 
-	default: // StorageJSONString
+	default:
 		if numericHint {
 			return fmt.Sprintf("JSONExtractFloat(%s, %s)", quoteIdent(bag.Column), quoteSQLString(keyPath))
 		}
@@ -786,7 +790,6 @@ func parseDurationSeconds(dur string) int {
 }
 
 func expandSQLMacros(sql string, start, end time.Time, rewrites []string) (string, []string) {
-	// Expand $__timeFilter(column_name)
 	for {
 		idx := strings.Index(sql, "$__timeFilter(")
 		if idx == -1 {

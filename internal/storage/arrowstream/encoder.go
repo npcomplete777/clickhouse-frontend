@@ -38,8 +38,8 @@ type colSpec struct {
 }
 
 // ClassifyClickHouseType maps any ClickHouse physical column type (including modern JSON,
-// LowCardinality, DateTime64, Map, Array, Decimal, UUID, IPv4/IPv6) to an Arrow field
-// optimized for zero-friction WebWorker & uPlot consumption in the browser.
+// Dynamic, Variant, LowCardinality, DateTime64, Map, Array, Tuple, Decimal, UUID, IPv4/IPv6)
+// to an Arrow field with preserved physical type metadata (`ch_type`).
 func ClassifyClickHouseType(name, chType string) (arrow.Field, colKind) {
 	clean := unwrapType(chType)
 	meta := arrow.NewMetadata([]string{"ch_type"}, []string{chType})
@@ -172,7 +172,6 @@ func StreamSQLRows(rows *sql.Rows, w io.Writer, onBatch func(totalRows uint64)) 
 		return fmt.Errorf("iterate rows: %w", err)
 	}
 
-	// Even if 0 rows matched, ensure schema header is flushed cleanly by writing an empty batch or closing ipcWriter.
 	if totalRows == 0 {
 		rec := builder.NewRecord()
 		err := ipcWriter.Write(rec)
@@ -189,64 +188,83 @@ func StreamSQLRows(rows *sql.Rows, w io.Writer, onBatch func(totalRows uint64)) 
 	return nil
 }
 
-// NormalizeValue converts driver-returned Go values into clean JSON-serializable values.
-func NormalizeValue(v any) any {
+// unwrapPointersPreserveInterfaces unwraps nil and multi-level pointers (like **time.Time or **chcol.JSON)
+// down to a single pointer if that pointer implements json.Marshaler or fmt.Stringer (such as *chcol.JSON),
+// preventing loss of pointer-receiver methods.
+func unwrapPointersPreserveInterfaces(v any) (any, bool) {
 	if v == nil {
-		return nil
+		return nil, true
 	}
-	// Dereference pointers returned by clickhouse-go scan
 	rv := reflect.ValueOf(v)
 	for rv.Kind() == reflect.Ptr {
 		if rv.IsNil() {
-			return nil
+			return nil, true
+		}
+		// Stop at *T if *T implements json.Marshaler or fmt.Stringer (and isn't **T)
+		if rv.Elem().Kind() != reflect.Ptr {
+			iface := rv.Interface()
+			if _, ok := iface.(time.Time); !ok {
+				if _, isJM := iface.(json.Marshaler); isJM {
+					return iface, false
+				}
+				if _, isStr := iface.(fmt.Stringer); isStr {
+					return iface, false
+				}
+			}
 		}
 		rv = rv.Elem()
 		v = rv.Interface()
 	}
+	return v, false
+}
 
-	switch val := v.(type) {
+// NormalizeValue converts driver-returned Go values into clean JSON-serializable values.
+func NormalizeValue(v any) any {
+	unwrapped, isNil := unwrapPointersPreserveInterfaces(v)
+	if isNil {
+		return nil
+	}
+
+	switch val := unwrapped.(type) {
 	case time.Time:
+		return val.UTC().Format(time.RFC3339Nano)
+	case *time.Time:
+		if val == nil {
+			return nil
+		}
 		return val.UTC().Format(time.RFC3339Nano)
 	case []byte:
 		return string(val)
 	case net.IP:
 		return val.String()
-	case fmt.Stringer:
-		// Wait: time.Time handled above; check if struct implements json.Marshaler first
-		if jm, ok := v.(json.Marshaler); ok {
-			if b, err := jm.MarshalJSON(); err == nil {
-				var parsed any
-				if json.Unmarshal(b, &parsed) == nil {
-					return parsed
-				}
-				return string(b)
-			}
-		}
-		return val.String()
-	default:
-		return v
 	}
+
+	if jm, ok := unwrapped.(json.Marshaler); ok {
+		if b, err := jm.MarshalJSON(); err == nil {
+			var parsed any
+			if json.Unmarshal(b, &parsed) == nil {
+				return parsed
+			}
+			return string(b)
+		}
+	}
+	if str, ok := unwrapped.(fmt.Stringer); ok {
+		return str.String()
+	}
+	return unwrapped
 }
 
 func appendValue(fb array.Builder, kind colKind, raw any) {
-	if raw == nil {
+	unwrapped, isNil := unwrapPointersPreserveInterfaces(raw)
+	if isNil {
 		fb.AppendNull()
 		return
-	}
-	rv := reflect.ValueOf(raw)
-	for rv.Kind() == reflect.Ptr {
-		if rv.IsNil() {
-			fb.AppendNull()
-			return
-		}
-		rv = rv.Elem()
-		raw = rv.Interface()
 	}
 
 	switch kind {
 	case kindBool:
 		b := fb.(*array.BooleanBuilder)
-		switch val := raw.(type) {
+		switch val := unwrapped.(type) {
 		case bool:
 			b.Append(val)
 		case uint8:
@@ -254,60 +272,67 @@ func appendValue(fb array.Builder, kind colKind, raw any) {
 		case int64:
 			b.Append(val != 0)
 		default:
-			b.Append(fmt.Sprint(raw) == "true" || fmt.Sprint(raw) == "1")
+			s := fmt.Sprint(unwrapped)
+			b.Append(s == "true" || s == "1")
 		}
 
 	case kindTimestampMs:
 		tb := fb.(*array.TimestampBuilder)
-		switch val := raw.(type) {
+		switch val := unwrapped.(type) {
 		case time.Time:
 			tb.Append(arrow.Timestamp(val.UnixMilli()))
+		case *time.Time:
+			if val == nil {
+				tb.AppendNull()
+			} else {
+				tb.Append(arrow.Timestamp(val.UnixMilli()))
+			}
 		case int64:
 			tb.Append(arrow.Timestamp(val))
 		case uint64:
 			tb.Append(arrow.Timestamp(int64(val)))
 		case string:
-			if t, err := time.Parse(time.RFC3339Nano, val); err == nil {
-				tb.Append(arrow.Timestamp(t.UnixMilli()))
-			} else if t, err := time.Parse("2006-01-02 15:04:05.999999999", val); err == nil {
-				tb.Append(arrow.Timestamp(t.UTC().UnixMilli()))
-			} else if t, err := time.Parse("2006-01-02 15:04:05", val); err == nil {
-				tb.Append(arrow.Timestamp(t.UTC().UnixMilli()))
+			appendParsedTime(tb, val)
+		default:
+			if str, ok := unwrapped.(fmt.Stringer); ok {
+				appendParsedTime(tb, str.String())
 			} else {
 				tb.AppendNull()
 			}
-		default:
-			tb.AppendNull()
 		}
 
 	case kindFloat64:
 		nb := fb.(*array.Float64Builder)
-		if f, ok := toFloat64(raw); ok && !math.IsNaN(f) && !math.IsInf(f, 0) {
+		if f, ok := toFloat64(unwrapped); ok && !math.IsNaN(f) && !math.IsInf(f, 0) {
 			nb.Append(f)
-		} else if math.IsNaN(f) || math.IsInf(f, 0) {
-			nb.AppendNull()
 		} else {
 			nb.AppendNull()
 		}
 
 	case kindJSONText:
 		sb := fb.(*array.StringBuilder)
-		switch val := raw.(type) {
+		switch val := unwrapped.(type) {
 		case string:
 			sb.Append(val)
 		case []byte:
 			sb.Append(string(val))
 		default:
-			if b, err := json.Marshal(val); err == nil {
+			if jm, ok := unwrapped.(json.Marshaler); ok {
+				if b, err := jm.MarshalJSON(); err == nil {
+					sb.Append(string(b))
+					return
+				}
+			}
+			if b, err := json.Marshal(unwrapped); err == nil {
 				sb.Append(string(b))
 			} else {
-				sb.Append(fmt.Sprint(val))
+				sb.Append(fmt.Sprint(unwrapped))
 			}
 		}
 
 	default:
 		sb := fb.(*array.StringBuilder)
-		switch val := raw.(type) {
+		switch val := unwrapped.(type) {
 		case string:
 			sb.Append(val)
 		case []byte:
@@ -317,9 +342,31 @@ func appendValue(fb array.Builder, kind colKind, raw any) {
 		case fmt.Stringer:
 			sb.Append(val.String())
 		default:
-			sb.Append(fmt.Sprint(val))
+			if jm, ok := unwrapped.(json.Marshaler); ok {
+				if b, err := jm.MarshalJSON(); err == nil {
+					sb.Append(strings.Trim(string(b), `"`))
+					return
+				}
+			}
+			sb.Append(fmt.Sprint(unwrapped))
 		}
 	}
+}
+
+func appendParsedTime(tb *array.TimestampBuilder, val string) {
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		"2006-01-02 15:04:05.999999999 -0700 MST",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	} {
+		if t, err := time.Parse(layout, val); err == nil {
+			tb.Append(arrow.Timestamp(t.UTC().UnixMilli()))
+			return
+		}
+	}
+	tb.AppendNull()
 }
 
 func toFloat64(v any) (float64, bool) {
@@ -355,6 +402,12 @@ func toFloat64(v any) (float64, bool) {
 		f, err := strconv.ParseFloat(n.String(), 64)
 		return f, err == nil
 	default:
+		if jm, ok := v.(json.Marshaler); ok {
+			if b, err := jm.MarshalJSON(); err == nil {
+				f, err := strconv.ParseFloat(strings.Trim(string(b), `"`), 64)
+				return f, err == nil
+			}
+		}
 		return 0, false
 	}
 }

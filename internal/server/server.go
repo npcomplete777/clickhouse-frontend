@@ -188,6 +188,8 @@ func (s *Server) Router() http.Handler {
 		// Physical Catalog & Auto-Detection
 		api.Get("/catalog/tables", s.handleListCatalogTables)
 		api.Post("/semantic/detect", s.handleDetectLens)
+		api.Post("/semantic/to-yaml", s.handleLensToYAML)
+		api.Post("/semantic/from-yaml", s.handleLensFromYAML)
 
 		// Semantic Dataset Lenses & Saved Views
 		api.Get("/lenses", s.handleListLenses)
@@ -201,8 +203,9 @@ func (s *Server) Router() http.Handler {
 		api.Post("/views", s.handleUpsertView)
 		api.Delete("/views/{id}", s.handleDeleteView)
 
-		// Bi-Directional Query Pre-Flight, Arrow Execution, Histogram, SSE Telemetry, & Kill
+		// Bi-Directional Query Pre-Flight, AST Mutation, Arrow Execution, Histogram, SSE Telemetry, & Kill
 		api.Post("/query/preflight", s.handleQueryPreflight)
+		api.Post("/query/mutate", s.handleQueryMutate)
 		api.Post("/query/execute", s.handleQueryExecuteArrow)
 		api.Post("/query/histogram", s.handleQueryHistogram)
 		api.Get("/query/{query_id}/events", s.handleQueryEventsSSE)
@@ -522,6 +525,36 @@ func (s *Server) handleImportLensYAML(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"lens": lens})
 }
 
+func (s *Server) handleLensToYAML(w http.ResponseWriter, r *http.Request) {
+	var lens semantic.DatasetLens
+	if err := json.NewDecoder(r.Body).Decode(&lens); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	yml, err := lens.ToYAML()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"yaml": yml})
+}
+
+func (s *Server) handleLensFromYAML(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		YAML string `json:"yaml"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	lens, err := semantic.FromYAML(req.YAML)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"lens": lens})
+}
+
 func (s *Server) handleDeleteLens(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if err := s.cfg.Store.DeleteLens(r.Context(), id); err != nil {
@@ -657,6 +690,27 @@ func (s *Server) handleQueryPreflight(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) handleQueryMutate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Query        string `json:"query"`
+		RemoveChipID string `json:"remove_chip_id,omitempty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if req.RemoveChipID != "" {
+		next, err := ql.RemoveChipFromQuery(req.Query, req.RemoveChipID)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"query": next})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"query": req.Query})
 }
 
 func (s *Server) handleQueryExecuteArrow(w http.ResponseWriter, r *http.Request) {

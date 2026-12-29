@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
+  BookmarkPlus,
   Copy,
+  Download,
   GitCompare,
   Play,
   Plus,
@@ -24,9 +26,10 @@ import {
   ArrowColumnStore,
   ColumnFacetSummary,
   formatBytes,
-  removePipedChip,
+  triggerBrowserDownload,
 } from '../lib/arrowClient';
 import { HistogramChart } from './HistogramChart';
+import { AggregationChart } from './AggregationChart';
 import { SelectMenu } from './ui/SelectMenu';
 import { GranuleTape } from './ui/GranuleTape';
 import { QueryEditor } from './ui/QueryEditor';
@@ -35,6 +38,8 @@ interface ExplorerViewProps {
   lenses: DatasetLens[];
   activeLensId: string;
   onSelectLens: (id: string) => void;
+  savedViews: SavedView[];
+  onRefreshViews: () => Promise<void>;
   externalQueryPatch: { lensId: string; query: string; nonce: number } | null;
   governance: SimGovernanceProfile;
   onPivotTrace: (traceId: string) => void;
@@ -49,7 +54,7 @@ function shortTypeTag(chType: string): string {
   if (chType.includes('LowCardinality')) return 'dict';
   if (chType === 'JSON' || chType.startsWith('JSON(')) return 'json';
   if (chType.startsWith('Map(')) return 'map';
-  if (chType.startsWith('Float')) return 'f64';
+  if (chType.startsWith('Float') || chType.startsWith('Decimal')) return 'f64';
   if (chType.startsWith('UInt8')) return 'u8';
   if (chType.startsWith('UInt') || chType.startsWith('Int')) return 'i64';
   return 'str';
@@ -85,6 +90,8 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   lenses,
   activeLensId,
   onSelectLens,
+  savedViews,
+  onRefreshViews,
   externalQueryPatch,
   governance,
   onPivotTrace,
@@ -100,7 +107,6 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   const [queryText, setQueryText] = useState<string>('');
   const [lookback, setLookback] = useState<string>('6h');
   const [customWindow, setCustomWindow] = useState<{ start: string; end: string } | null>(null);
-  const [savedViews, setSavedViews] = useState<SavedView[]>([]);
 
   const [preflight, setPreflight] = useState<PreflightReport | null>(null);
   const [preflightError, setPreflightError] = useState<string | null>(null);
@@ -124,16 +130,23 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   const [newFilterOp, setNewFilterOp] = useState<string>('==');
   const [newFilterVal, setNewFilterVal] = useState<string>('');
 
+  const [savingView, setSavingView] = useState<boolean>(false);
+  const [newViewTitle, setNewViewTitle] = useState<string>('');
+
+  // Prevents lens-change effect from clobbering an explicit cross-lens SavedView or CommandPalette load
+  const pendingCrossLensRef = useRef<string | null>(null);
+
   const abortRef = useRef<AbortController | null>(null);
   const gridViewportRef = useRef<HTMLDivElement | null>(null);
   const [viewportHeight, setViewportHeight] = useState<number>(460);
 
-  useEffect(() => {
-    api.listViews().then((res) => setSavedViews(res.views || [])).catch(() => {});
-  }, []);
-
+  // Initialize default query when lens changes manually
   useEffect(() => {
     if (!activeLens) return;
+    if (pendingCrossLensRef.current === activeLens.id) {
+      pendingCrossLensRef.current = null;
+      return;
+    }
     if (externalQueryPatch && externalQueryPatch.lensId === activeLens.id) return;
     const def = activeLens.default_query || `${activeLens.table}\n| limit 200`;
     setQueryMode('piped');
@@ -142,9 +155,11 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
     setCustomWindow(null);
   }, [activeLens?.id]);
 
+  // Apply external query patches (from CommandPalette, Runbook, or Cohort Diff)
   useEffect(() => {
     if (!externalQueryPatch) return;
     if (externalQueryPatch.lensId && externalQueryPatch.lensId !== activeLensId) {
+      pendingCrossLensRef.current = externalQueryPatch.lensId;
       onSelectLens(externalQueryPatch.lensId);
     }
     setQueryMode('piped');
@@ -164,6 +179,47 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
     return () => ro.disconnect();
   }, []);
 
+  // Keyboard ArrowUp / ArrowDown row stepping when a record is open in the inspector
+  useEffect(() => {
+    if (selectedRowIdx === null || !arrowStore) return;
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setSelectedRowIdx((prev) => {
+          const next = Math.min((prev ?? 0) + 1, arrowStore.numRows - 1);
+          ensureRowVisible(next);
+          return next;
+        });
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSelectedRowIdx((prev) => {
+          const next = Math.max((prev ?? 0) - 1, 0);
+          ensureRowVisible(next);
+          return next;
+        });
+      } else if (e.key === 'Escape') {
+        setSelectedRowIdx(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selectedRowIdx, arrowStore]);
+
+  const ensureRowVisible = (rowIdx: number) => {
+    const vp = gridViewportRef.current;
+    if (!vp) return;
+    const rowTop = rowIdx * ROW_HEIGHT;
+    const rowBottom = rowTop + ROW_HEIGHT + 34;
+    if (rowTop < vp.scrollTop) {
+      vp.scrollTop = rowTop;
+    } else if (rowBottom > vp.scrollTop + vp.clientHeight) {
+      vp.scrollTop = rowBottom - vp.clientHeight;
+    }
+  };
+
+  // Debounced Pre-Flight EXPLAIN indexes = 1 analysis
   useEffect(() => {
     if (!activeLens || !queryText.trim()) return;
     const ac = new AbortController();
@@ -190,7 +246,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
           if (err.name === 'AbortError') return;
           setPreflightError(err.message);
         });
-    }, 160);
+    }, 150);
 
     return () => {
       clearTimeout(timer);
@@ -199,10 +255,12 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   }, [activeLens?.id, queryMode, queryText, lookback, customWindow, governance]);
 
   const executeQuery = useCallback(
-    async (overrideText?: string, overrideMode?: QueryMode) => {
-      if (!activeLens) return;
+    async (overrideText?: string, overrideMode?: QueryMode, overrideDatasetId?: string, overrideLookback?: string) => {
+      const targetDatasetId = overrideDatasetId || activeLens?.id;
+      if (!targetDatasetId) return;
       const q = overrideText ?? queryText;
       const m = overrideMode ?? queryMode;
+      const lb = overrideLookback ?? lookback;
       if (!q.trim()) return;
 
       abortRef.current?.abort();
@@ -220,10 +278,10 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
           api.executeArrowQuery(
             {
               query_id: qid,
-              dataset_id: activeLens.id,
+              dataset_id: targetDatasetId,
               mode: m,
               query: q,
-              lookback,
+              lookback: lb,
               start_time: customWindow?.start,
               end_time: customWindow?.end,
               limit: 500,
@@ -232,20 +290,22 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             (ev) => setLiveProgress(ev),
             ac.signal,
           ),
-          api
-            .fetchHistogram(
-              {
-                dataset_id: activeLens.id,
-                mode: m,
-                query: q,
-                lookback,
-                start_time: customWindow?.start,
-                end_time: customWindow?.end,
-              },
-              governance,
-              ac.signal,
-            )
-            .catch(() => ({ sql: '', rows: [] as HistogramRow[] })),
+          m === 'piped'
+            ? api
+                .fetchHistogram(
+                  {
+                    dataset_id: targetDatasetId,
+                    mode: m,
+                    query: q,
+                    lookback: lb,
+                    start_time: customWindow?.start,
+                    end_time: customWindow?.end,
+                  },
+                  governance,
+                  ac.signal,
+                )
+                .catch(() => ({ sql: '', rows: [] as HistogramRow[] }))
+            : Promise.resolve({ sql: '', rows: [] as HistogramRow[] }),
         ]);
 
         setArrowStore(arrowRes.store);
@@ -262,7 +322,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
         setActiveQueryId(null);
       }
     },
-    [activeLens, queryText, queryMode, lookback, customWindow, governance],
+    [activeLens?.id, queryText, queryMode, lookback, customWindow, governance],
   );
 
   const autoRunKey = `${activeLens?.id || ''}::${lookback}::${customWindow?.start || ''}::${governance.id}::${externalQueryPatch?.nonce || 0}`;
@@ -271,8 +331,8 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
     if (!activeLens || !queryText.trim()) return;
     if (lastAutoRunRef.current === autoRunKey) return;
     lastAutoRunRef.current = autoRunKey;
-    executeQuery(queryText, queryMode);
-  }, [autoRunKey, queryText, queryMode, activeLens, executeQuery]);
+    executeQuery(queryText, queryMode, activeLens.id, lookback);
+  }, [autoRunKey, queryText, queryMode, activeLens, lookback, executeQuery]);
 
   const facets: ColumnFacetSummary[] = useMemo(() => {
     if (!arrowStore || !activeLens) return [];
@@ -282,7 +342,6 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
     return arrowStore.computeFacets(candidates);
   }, [arrowStore, activeLens]);
 
-  // Compute max values per numeric column for inline proportion micro-bars
   const columnMaxima = useMemo(() => {
     const maxima = new Map<number, number>();
     if (!arrowStore || arrowStore.numRows === 0) return maxima;
@@ -309,10 +368,15 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
     executeQuery(next, 'piped');
   };
 
-  const handleRemoveChip = (field: string, op: string, value: string) => {
-    const next = removePipedChip(queryText, field, op, value);
-    setQueryText(next);
-    executeQuery(next, 'piped');
+  // Lossless server-backed AST chip removal (handles `in (...)`, compound `and`, single/double quotes)
+  const handleRemoveChip = async (chipId: string) => {
+    try {
+      const res = await api.mutateQuery(queryText, chipId);
+      setQueryText(res.query);
+      executeQuery(res.query, 'piped');
+    } catch (err: unknown) {
+      onToast(err instanceof Error ? err.message : 'Failed to update AST filter');
+    }
   };
 
   const handleOneClickPKFix = () => {
@@ -329,17 +393,75 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
     onToast(`Constrained leading sorting key: ${pkCol} == "${sampleVal}"`);
   };
 
+  // Race-free cross-lens Saved Query loader
   const handleLoadView = (viewId: string) => {
     const view = savedViews.find((v) => v.id === viewId);
     if (!view) return;
-    if (view.dataset_id && view.dataset_id !== activeLens?.id) {
-      onSelectLens(view.dataset_id);
+    const targetLensId = view.dataset_id || activeLens?.id || '';
+    const targetMode = view.query_mode || 'piped';
+    const targetLookback = view.time_range || lookback;
+
+    if (targetLensId && targetLensId !== activeLens?.id) {
+      pendingCrossLensRef.current = targetLensId;
+      onSelectLens(targetLensId);
     }
-    setQueryMode(view.query_mode || 'piped');
+    setQueryMode(targetMode);
     setQueryText(view.query_text);
-    if (view.time_range) setLookback(view.time_range);
+    setLookback(targetLookback);
     setCustomWindow(null);
-    setTimeout(() => executeQuery(view.query_text, view.query_mode || 'piped'), 25);
+    setSelectedRowIdx(null);
+    lastAutoRunRef.current = `${targetLensId}::${targetLookback}::::${governance.id}::${externalQueryPatch?.nonce || 0}`;
+    executeQuery(view.query_text, targetMode, targetLensId, targetLookback);
+  };
+
+  const handleSaveCurrentView = async () => {
+    if (!activeLens || !newViewTitle.trim()) return;
+    try {
+      await api.upsertView({
+        name: newViewTitle.trim(),
+        dataset_id: activeLens.id,
+        query_mode: queryMode,
+        query_text: queryText,
+        time_range: lookback,
+      });
+      await onRefreshViews();
+      setSavingView(false);
+      setNewViewTitle('');
+      onToast(`Saved query "${newViewTitle.trim()}"`);
+    } catch (err: unknown) {
+      onToast(err instanceof Error ? err.message : 'Failed to save query');
+    }
+  };
+
+  const handleDrillFromAggregation = (field: string, value: string) => {
+    if (!activeLens) return;
+    // Strip `| summarize ...` stage to drill straight into underlying raw rows for that group!
+    const baseLines = queryText
+      .split('\n')
+      .filter((l) => {
+        const tl = l.trim().toLowerCase();
+        return !tl.startsWith('| summarize ') && !tl.startsWith('| stats ') && !tl.startsWith('| sort ');
+      });
+    const next = appendPipedFilter(baseLines.join('\n'), field, '==', value);
+    setQueryMode('piped');
+    setQueryText(next);
+    executeQuery(next, 'piped');
+    onToast(`Drilled into ${field} == "${value}"`);
+  };
+
+  const handleExport = (fmt: string) => {
+    if (!arrowStore || arrowStore.numRows === 0) return;
+    const baseName = `${activeLens?.table || 'granule'}_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}`;
+    if (fmt === 'csv') {
+      triggerBrowserDownload([arrowStore.toCSV()], 'text/csv;charset=utf-8', `${baseName}.csv`);
+      onToast(`Exported ${arrowStore.numRows.toLocaleString()} rows as CSV`);
+    } else if (fmt === 'ndjson') {
+      triggerBrowserDownload([arrowStore.toNDJSON()], 'application/x-ndjson', `${baseName}.jsonl`);
+      onToast(`Exported ${arrowStore.numRows.toLocaleString()} rows as NDJSON`);
+    } else if (fmt === 'arrow') {
+      triggerBrowserDownload([arrowStore.rawIPC], 'application/vnd.apache.arrow.stream', `${baseName}.arrow`);
+      onToast(`Downloaded raw Apache Arrow IPC stream (${formatBytes(arrowBytes)})`);
+    }
   };
 
   const totalRows = arrowStore?.numRows || 0;
@@ -374,7 +496,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
     <div className="flex flex-col h-full bg-[#0f0f12] overflow-hidden">
       {/* 1. Flush Workbench Context Header */}
       <div className="h-10 shrink-0 px-3 border-b border-[#202026] bg-[#111115] flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center gap-2 min-w-0">
           <SelectMenu
             compact
             value={activeLens?.id || ''}
@@ -389,7 +511,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
           />
 
           {activeLens?.physical?.sorting_key && (
-            <span className="hidden xl:inline-flex items-center gap-1.5 text-[11px] font-mono text-[#787884] truncate">
+            <span className="hidden 2xl:inline-flex items-center gap-1.5 text-[11px] font-mono text-[#787884] truncate">
               <span className="text-[#52525e]">order</span>
               <span className="text-[#a0a0ab]">({activeLens.physical.sorting_key})</span>
             </span>
@@ -410,6 +532,47 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               description: v.description,
             }))}
           />
+
+          {!savingView ? (
+            <button
+              type="button"
+              onClick={() => setSavingView(true)}
+              title="Save current query to SQLite ControlStore"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#151519] hover:bg-[#1d1d24] border border-[#25252d] text-[11px] text-[#a0a0ab] hover:text-white cursor-pointer"
+            >
+              <BookmarkPlus className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">Save</span>
+            </button>
+          ) : (
+            <div className="inline-flex items-center gap-1 bg-[#16161b] border border-[#3a3a46] rounded px-2 py-0.5">
+              <input
+                type="text"
+                autoFocus
+                value={newViewTitle}
+                onChange={(e) => setNewViewTitle(e.target.value)}
+                placeholder="Query title..."
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleSaveCurrentView();
+                  else if (e.key === 'Escape') setSavingView(false);
+                }}
+                className="bg-transparent text-xs text-white w-36 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={handleSaveCurrentView}
+                className="text-[11px] px-1.5 py-0.5 rounded bg-[#e5a93c] text-black font-semibold cursor-pointer"
+              >
+                save
+              </button>
+              <button
+                type="button"
+                onClick={() => setSavingView(false)}
+                className="text-[#71717a] hover:text-white cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
@@ -468,7 +631,6 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
 
       {/* 2. Flush Bi-Directional Query & AST Bar */}
       <div className="border-b border-[#202026] bg-[#0d0d10] shrink-0">
-        {/* AST Filter Tokens + Dialect Switcher */}
         <div className="px-3 py-1.5 border-b border-[#1b1b21] flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 flex-wrap min-w-0">
             <span className="micro-label mr-1">filters</span>
@@ -488,12 +650,13 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                     />
                     <span className="text-[#c8c8d0]">{chip.field}</span>
                     <span className="text-[#666672]">{chip.op}</span>
-                    <span className="text-[#e5a93c]">{chip.value}</span>
+                    {chip.value && <span className="text-[#e5a93c]">{chip.value}</span>}
                     {queryMode === 'piped' && (
                       <button
                         type="button"
-                        onClick={() => handleRemoveChip(chip.field, chip.op, chip.value)}
+                        onClick={() => handleRemoveChip(chip.id)}
                         className="text-[#666672] hover:text-[#ef6461] ml-0.5 cursor-pointer"
+                        title="Remove predicate from AST"
                       >
                         <X className="w-3 h-3" />
                       </button>
@@ -537,34 +700,37 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                   compact
                   value={newFilterOp}
                   onChange={setNewFilterOp}
-                  widthClass="w-28"
-                  options={['==', '!=', '>=', '<=', '>', '<', 'contains'].map((op) => ({
+                  widthClass="w-32"
+                  options={['==', '!=', '>=', '<=', '>', '<', 'contains', 'is not null'].map((op) => ({
                     value: op,
                     label: op,
                   }))}
                 />
-                <input
-                  type="text"
-                  value={newFilterVal}
-                  onChange={(e) => setNewFilterVal(e.target.value)}
-                  placeholder="value"
-                  autoFocus
-                  className="bg-[#0e0e11] border border-[#272730] text-xs font-mono text-[#ededf0] px-2 py-0.5 rounded w-28 focus:outline-none focus:border-[#e5a93c]"
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && newFilterField && newFilterVal) {
-                      const next = appendPipedFilter(queryText, newFilterField, newFilterOp, newFilterVal);
-                      setQueryText(next);
-                      setAddingFilter(false);
-                      executeQuery(next, 'piped');
-                    } else if (e.key === 'Escape') {
-                      setAddingFilter(false);
-                    }
-                  }}
-                />
+                {newFilterOp !== 'is null' && newFilterOp !== 'is not null' && (
+                  <input
+                    type="text"
+                    value={newFilterVal}
+                    onChange={(e) => setNewFilterVal(e.target.value)}
+                    placeholder="value"
+                    autoFocus
+                    className="bg-[#0e0e11] border border-[#272730] text-xs font-mono text-[#ededf0] px-2 py-0.5 rounded w-28 focus:outline-none focus:border-[#e5a93c]"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && newFilterField && newFilterVal) {
+                        const next = appendPipedFilter(queryText, newFilterField, newFilterOp, newFilterVal);
+                        setQueryText(next);
+                        setAddingFilter(false);
+                        executeQuery(next, 'piped');
+                      } else if (e.key === 'Escape') {
+                        setAddingFilter(false);
+                      }
+                    }}
+                  />
+                )}
                 <button
                   type="button"
                   onClick={() => {
-                    if (newFilterField && newFilterVal) {
+                    const needsVal = newFilterOp !== 'is null' && newFilterOp !== 'is not null';
+                    if (newFilterField && (!needsVal || newFilterVal)) {
                       const next = appendPipedFilter(queryText, newFilterField, newFilterOp, newFilterVal);
                       setQueryText(next);
                       setAddingFilter(false);
@@ -653,7 +819,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
           </div>
         </div>
 
-        {/* Guttered Syntax-Highlighted Editor + Optional Compiled SQL Split */}
+        {/* Guttered Zero-Drift Syntax Editor + Optional Compiled SQL Split */}
         <div className="grid grid-cols-1 lg:grid-cols-12">
           <div className={showCompiledSQL ? 'lg:col-span-7 border-r border-[#202026]' : 'lg:col-span-12'}>
             <QueryEditor
@@ -663,7 +829,6 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               placeholder="settlement_ledger | where account_tier == 'principal' | limit 250"
             />
 
-            {/* Subtle Schema Index Strip */}
             {activeLens?.suggestions && activeLens.suggestions.length > 0 && (
               <div className="px-3 py-1 bg-[#0d0d10] border-t border-[#18181e] flex items-center gap-2 overflow-x-auto">
                 <span className="micro-label shrink-0">keys</span>
@@ -708,7 +873,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                   copy
                 </button>
               </div>
-              <pre className="text-[11px] font-mono text-[#c8c8d0] overflow-auto max-h-28 leading-relaxed">
+              <pre className="text-[11px] font-mono text-[#c8c8d0] overflow-auto max-h-36 leading-relaxed">
                 {preflight?.compiled_sql || '-- compiling...'}
               </pre>
             </div>
@@ -727,20 +892,23 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
         />
       </div>
 
-      {/* 3. Flush Timeline Histogram */}
-      {!preflight?.has_aggregation && (
-        <HistogramChart
-          rows={histogramRows}
-          onBrushRange={(startISO, endISO) => {
-            setCustomWindow({ start: startISO, end: endISO });
-          }}
-        />
+      {/* 3. Adaptive Visualization Strip: Event Histogram OR OLAP Summarize Chart */}
+      {preflight?.has_aggregation ? (
+        <AggregationChart store={arrowStore} onDrillGroup={handleDrillFromAggregation} />
+      ) : (
+        (queryMode === 'piped' || histogramRows.length > 0) && (
+          <HistogramChart
+            rows={histogramRows}
+            onBrushRange={(startISO, endISO) => {
+              setCustomWindow({ start: startISO, end: endISO });
+            }}
+          />
+        )
       )}
 
       {/* 4. Flush 3-Pane Columnar Data Surface */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
-        {/* Left: Live Columnar Distributions */}
-        {showFacets && (
+        {showFacets && facets.length > 0 && (
           <aside className="hidden md:flex w-56 shrink-0 flex-col border-r border-[#202026] bg-[#0d0d10] overflow-hidden">
             <div className="h-8 px-3 border-b border-[#1c1c22] flex items-center justify-between">
               <span className="micro-label">distributions</span>
@@ -806,7 +974,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
         <div className="flex-1 flex flex-col min-w-0 bg-[#0f0f12] overflow-hidden">
           <div className="h-8 px-3 border-b border-[#1c1c22] bg-[#111115] flex items-center justify-between text-[11px] font-mono text-[#787884]">
             <div className="flex items-center gap-3">
-              {!showFacets && (
+              {!showFacets && facets.length > 0 && (
                 <button
                   type="button"
                   onClick={() => setShowFacets(true)}
@@ -832,6 +1000,36 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                 </span>
               )}
             </div>
+
+            {totalRows > 0 && (
+              <div className="flex items-center gap-2 text-[10.5px]">
+                <span className="text-[#52525e] hidden sm:inline">export</span>
+                <button
+                  type="button"
+                  onClick={() => handleExport('csv')}
+                  className="text-[#8a8a96] hover:text-white cursor-pointer"
+                >
+                  csv
+                </button>
+                <span className="text-[#34343e]">·</span>
+                <button
+                  type="button"
+                  onClick={() => handleExport('ndjson')}
+                  className="text-[#8a8a96] hover:text-white cursor-pointer"
+                >
+                  jsonl
+                </button>
+                <span className="text-[#34343e]">·</span>
+                <button
+                  type="button"
+                  onClick={() => handleExport('arrow')}
+                  className="inline-flex items-center gap-1 text-[#8a8a96] hover:text-[#e5a93c] cursor-pointer"
+                >
+                  <Download className="w-3 h-3" />
+                  .arrow
+                </button>
+              </div>
+            )}
           </div>
 
           {execError ? (
@@ -848,7 +1046,6 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
               className="flex-1 overflow-auto relative"
             >
-              {/* Sticky Column Header Row */}
               <div className="sticky top-0 z-10 flex bg-[#131317] border-b border-[#22222a] text-[11px] font-mono text-[#a0a0ab] min-w-max">
                 {traceColIdx !== -1 && (
                   <div className="w-14 shrink-0 px-2 py-1.5 border-r border-[#1e1e24] text-[#666672]">
@@ -867,7 +1064,6 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                 ))}
               </div>
 
-              {/* Virtualized Rows */}
               <div style={{ height: totalRows * ROW_HEIGHT, position: 'relative' }} className="min-w-max">
                 {Array.from({ length: Math.max(0, endRow - startRow) }, (_, offset) => {
                   const rIdx = startRow + offset;
@@ -987,11 +1183,13 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
           )}
         </div>
 
-        {/* Right: Flush Record & JSON Path Inspector */}
+        {/* Right: Flush Record & JSON Path Inspector (↑/↓ keyboard navigable) */}
         {selectedRowObj && (
           <aside className="w-84 xl:w-96 shrink-0 flex flex-col border-l border-[#202026] bg-[#0d0d10] overflow-hidden">
             <div className="h-8 px-3 border-b border-[#1c1c22] flex items-center justify-between">
-              <span className="micro-label">record #{selectedRowIdx}</span>
+              <span className="micro-label">
+                record #{selectedRowIdx} <span className="text-[#52525e] ml-1">(↑↓)</span>
+              </span>
               <div className="flex items-center gap-2">
                 <button
                   type="button"

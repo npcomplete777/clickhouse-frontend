@@ -88,6 +88,41 @@ export const SchemaMapperView: React.FC<SchemaMapperViewProps> = ({
     }
   };
 
+  const handleToggleYAMLMode = async () => {
+    if (!yamlMode && draftLens) {
+      try {
+        const res = await api.lensToYAML(draftLens);
+        setYamlText(res.yaml);
+      } catch (err: unknown) {
+        onToast(err instanceof Error ? err.message : 'Failed to serialize YAML');
+      }
+      setYamlMode(true);
+    } else if (yamlMode) {
+      try {
+        const res = await api.lensFromYAML(yamlText);
+        setDraftLens({
+          ...draftLens,
+          ...res.lens,
+          capabilities: draftLens?.capabilities || [],
+        });
+        setYamlMode(false);
+      } catch (err: unknown) {
+        onToast(err instanceof Error ? err.message : 'Invalid YAML specification');
+      }
+    }
+  };
+
+  const handleDeleteCurrentLens = async () => {
+    if (!draftLens?.id) return;
+    try {
+      await api.deleteLens(draftLens.id);
+      await onRefreshAll();
+      onToast(`Unmounted lens ${draftLens.name}`);
+    } catch (err: unknown) {
+      onToast(err instanceof Error ? err.message : 'Failed to delete lens');
+    }
+  };
+
   const handleSaveLens = async () => {
     try {
       let savedId = '';
@@ -308,6 +343,15 @@ export const SchemaMapperView: React.FC<SchemaMapperViewProps> = ({
                 </div>
 
                 <div className="flex items-center gap-2">
+                  {lenses.some((l) => l.id === draftLens.id) && lenses.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={handleDeleteCurrentLens}
+                      className="px-2.5 py-1 rounded bg-[#1b1214] hover:bg-[#2a171a] border border-[#3d1e22] text-xs text-[#f28b82] cursor-pointer"
+                    >
+                      Unmount
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={handleAutoDetect}
@@ -317,7 +361,7 @@ export const SchemaMapperView: React.FC<SchemaMapperViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setYamlMode((v) => !v)}
+                    onClick={handleToggleYAMLMode}
                     className="px-2.5 py-1 rounded bg-[#16161b] hover:bg-[#1e1e26] border border-[#282832] text-xs font-mono text-[#c8c8d0] cursor-pointer"
                   >
                     {yamlMode ? 'Form' : 'YAML'}
