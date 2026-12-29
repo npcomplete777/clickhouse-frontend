@@ -1,0 +1,255 @@
+import {
+  AuditEntry,
+  BubbleUpResult,
+  ConnectionView,
+  DatasetLens,
+  ExecutionEvent,
+  FinOpsSnapshot,
+  HistogramRow,
+  MCPToolDescriptor,
+  PreflightReport,
+  QueryMode,
+  SavedView,
+  SimGovernanceProfile,
+  TablePhysicalMeta,
+  TraceDetail,
+  TraceSummary,
+} from '../types/api';
+import { ArrowColumnStore } from './arrowClient';
+
+async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers || {}),
+    },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data as T;
+}
+
+export const api = {
+  getHealth: (gov?: SimGovernanceProfile) =>
+    fetchJSON<{ edition: string; version: string; policy_engine: string }>('/api/v1/health', {
+      headers: gov?.headers,
+    }),
+
+  listConnections: () =>
+    fetchJSON<{ connections: ConnectionView[] }>('/api/v1/connections'),
+
+  upsertConnection: (cfg: Partial<ConnectionView>) =>
+    fetchJSON<{ id: string }>('/api/v1/connections', {
+      method: 'POST',
+      body: JSON.stringify(cfg),
+    }),
+
+  testConnection: (id: string) =>
+    fetchJSON<{ ok: boolean }>(`/api/v1/connections/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+    }),
+
+  listCatalogTables: (connectionId = '', database = '', refresh = false) =>
+    fetchJSON<{ tables: TablePhysicalMeta[] }>(
+      `/api/v1/catalog/tables?connection_id=${encodeURIComponent(connectionId)}&database=${encodeURIComponent(database)}&refresh=${refresh}`,
+    ),
+
+  detectLens: (connectionId: string, database: string, table: string) =>
+    fetchJSON<{ lens: DatasetLens; yaml: string; capabilities: string[]; physical: TablePhysicalMeta }>(
+      '/api/v1/semantic/detect',
+      {
+        method: 'POST',
+        body: JSON.stringify({ connection_id: connectionId, database, table }),
+      },
+    ),
+
+  listLenses: (connectionId = '') =>
+    fetchJSON<{ lenses: DatasetLens[] }>(`/api/v1/lenses?connection_id=${encodeURIComponent(connectionId)}`),
+
+  upsertLens: (lens: Partial<DatasetLens>) =>
+    fetchJSON<{ lens: DatasetLens; yaml: string }>('/api/v1/lenses', {
+      method: 'POST',
+      body: JSON.stringify(lens),
+    }),
+
+  importLensYAML: (yaml: string) =>
+    fetchJSON<{ lens: DatasetLens }>('/api/v1/lenses/import-yaml', {
+      method: 'POST',
+      body: JSON.stringify({ yaml }),
+    }),
+
+  deleteLens: (id: string) =>
+    fetchJSON<{ deleted: string }>(`/api/v1/lenses/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  listViews: (datasetId = '') =>
+    fetchJSON<{ views: SavedView[] }>(`/api/v1/views?dataset_id=${encodeURIComponent(datasetId)}`),
+
+  upsertView: (view: Partial<SavedView>) =>
+    fetchJSON<{ view: SavedView }>('/api/v1/views', {
+      method: 'POST',
+      body: JSON.stringify(view),
+    }),
+
+  preflightQuery: (
+    params: {
+      dataset_id?: string;
+      connection_id?: string;
+      mode: QueryMode;
+      query: string;
+      lookback?: string;
+      start_time?: string;
+      end_time?: string;
+      limit?: number;
+    },
+    gov?: SimGovernanceProfile,
+    signal?: AbortSignal,
+  ) =>
+    fetchJSON<PreflightReport>('/api/v1/query/preflight', {
+      method: 'POST',
+      headers: gov?.headers,
+      signal,
+      body: JSON.stringify({
+        ...params,
+        sim_enterprise: gov?.simEnterprise || false,
+      }),
+    }),
+
+  executeArrowQuery: async (
+    params: {
+      query_id: string;
+      dataset_id?: string;
+      connection_id?: string;
+      mode: QueryMode;
+      query: string;
+      lookback?: string;
+      start_time?: string;
+      end_time?: string;
+      limit?: number;
+      allow_override?: boolean;
+    },
+    gov?: SimGovernanceProfile,
+    onProgress?: (ev: ExecutionEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<{ store: ArrowColumnStore; byteLength: number; elapsedMs: number }> => {
+    const t0 = performance.now();
+
+    // Open SSE live progress listener for this deterministic query_id
+    let es: EventSource | null = null;
+    if (onProgress && typeof EventSource !== 'undefined') {
+      es = new EventSource(`/api/v1/query/${encodeURIComponent(params.query_id)}/events`);
+      es.onmessage = (msg) => {
+        try {
+          const ev = JSON.parse(msg.data) as ExecutionEvent;
+          onProgress(ev);
+          if (ev.stage === 'completed' || ev.stage === 'error') {
+            es?.close();
+          }
+        } catch {
+          // ignore malformed keepalive
+        }
+      };
+      es.onerror = () => {
+        es?.close();
+      };
+    }
+
+    try {
+      const res = await fetch('/api/v1/query/execute', {
+        method: 'POST',
+        signal,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(gov?.headers || {}),
+        },
+        body: JSON.stringify({
+          ...params,
+          sim_enterprise: gov?.simEnterprise || false,
+        }),
+      });
+
+      if (!res.ok) {
+        const errPayload = await res.json().catch(() => ({}));
+        throw new Error(errPayload.error || `Query execution failed (HTTP ${res.status})`);
+      }
+
+      const buf = await res.arrayBuffer();
+      const store = ArrowColumnStore.fromIPCBuffer(buf);
+      const elapsedMs = Math.round(performance.now() - t0);
+      return { store, byteLength: buf.byteLength, elapsedMs };
+    } finally {
+      es?.close();
+    }
+  },
+
+  fetchHistogram: (
+    params: {
+      dataset_id?: string;
+      mode: QueryMode;
+      query: string;
+      lookback?: string;
+      start_time?: string;
+      end_time?: string;
+    },
+    gov?: SimGovernanceProfile,
+    signal?: AbortSignal,
+  ) =>
+    fetchJSON<{ sql: string; rows: HistogramRow[] }>('/api/v1/query/histogram', {
+      method: 'POST',
+      headers: gov?.headers,
+      signal,
+      body: JSON.stringify({
+        ...params,
+        sim_enterprise: gov?.simEnterprise || false,
+      }),
+    }),
+
+  killQuery: (queryId: string) =>
+    fetchJSON<{ killed: string }>(`/api/v1/query/${encodeURIComponent(queryId)}`, {
+      method: 'DELETE',
+    }),
+
+  listTraces: (opts: { lookback?: string; service?: string; errors_only?: boolean; ai_only?: boolean }) =>
+    fetchJSON<{ lens_id: string; traces: TraceSummary[] }>(
+      `/api/v1/traces?lookback=${encodeURIComponent(opts.lookback || '6h')}&service=${encodeURIComponent(opts.service || '')}&errors_only=${Boolean(opts.errors_only)}&ai_only=${Boolean(opts.ai_only)}`,
+    ),
+
+  getTraceDetail: (traceId: string) =>
+    fetchJSON<TraceDetail>(`/api/v1/traces/${encodeURIComponent(traceId)}`),
+
+  runBubbleUp: (params: {
+    dataset_id: string;
+    anomaly_predicate: string;
+    lookback?: string;
+    start_time?: string;
+    end_time?: string;
+  }) =>
+    fetchJSON<BubbleUpResult>('/api/v1/bubbleup', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    }),
+
+  getFinOpsSnapshot: (database = '') =>
+    fetchJSON<{ snapshot: FinOpsSnapshot; audits: AuditEntry[] }>(
+      `/api/v1/finops/snapshot?database=${encodeURIComponent(database)}`,
+    ),
+
+  emitOTLPBurst: () =>
+    fetchJSON<{ trace_id: string; ingested_spans: number; ingested_logs: number }>('/api/v1/otlp/test-burst', {
+      method: 'POST',
+    }),
+
+  listMCPTools: () =>
+    fetchJSON<{ tools: MCPToolDescriptor[] }>('/api/v1/mcp/tools'),
+
+  callMCPTool: (name: string, args: unknown, gov?: SimGovernanceProfile) =>
+    fetchJSON<{ tool: string; result: unknown }>('/api/v1/mcp/call', {
+      method: 'POST',
+      headers: gov?.headers,
+      body: JSON.stringify({ name, arguments: args }),
+    }),
+};

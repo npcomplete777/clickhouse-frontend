@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Build Frontend Bundle
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Go Unit Tests
+        run: go test -race ./pkg/... ./internal/... ./ee/...
+
+      - name: Build Single Binaries (OSS, EE, Cloud)
+        run: |
+          mkdir -p bin
+          go build -ldflags="-s -w" -trimpath -o bin/granule ./cmd/granule
+          go build -ldflags="-s -w" -trimpath -o bin/granule-ee ./cmd/granule-ee
+          go build -tags nochdb -ldflags="-s -w" -trimpath -o bin/granule-cloud ./cmd/granule

@@ -1,0 +1,19 @@
+# Compiled binaries & build artifacts
+bin/
+ui/dist/*
+!ui/dist/index.html
+ui/node_modules/
+
+# Local runtime state
+.granule/
+.chstudio/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# OS & editor files
+.DS_Store
+*.swp
+*.tsbuildinfo
+.idea/
+.vscode/
