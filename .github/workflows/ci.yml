@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  build-and-test:
+  unit:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,19 +21,58 @@ jobs:
         with:
           go-version-file: 'go.mod'
 
-      - name: Build & Test Frontend Bundle
+      - name: Frontend typecheck, unit tests, bundle
         working-directory: ui
         run: |
           npm ci
           npm test
           npm run build
 
-      - name: Run Go Unit Tests
-        run: go test -race ./pkg/... ./internal/... ./ee/...
+      - name: Go vet + unit tests (live-infra tests skip here)
+        run: |
+          go vet ./...
+          go test -race ./pkg/... ./internal/... ./ee/...
 
-      - name: Build Single Binaries (OSS, EE, Cloud)
+      - name: Open-core boundary (OSS must not import ee/*)
+        run: '! grep -rn "clickhouse-frontend/ee/" internal/ pkg/ cmd/granule/'
+
+      - name: Build binaries (OSS, EE, Cloud)
         run: |
           mkdir -p bin
           go build -ldflags="-s -w" -trimpath -o bin/granule ./cmd/granule
           go build -ldflags="-s -w" -trimpath -o bin/granule-ee ./cmd/granule-ee
-          go build -tags nochdb -ldflags="-s -w" -trimpath -o bin/granule-cloud ./cmd/granule
+          go build -tags nochdb -ldflags="-s -w" -trimpath -o bin/granule-cloud ./cmd/granule-ee
+
+  live:
+    # Full pipeline against real ClickHouse + Postgres containers: seed, live Go tests
+    # (GRANULE_REQUIRE_LIVE=1, so skips fail), binaries, Playwright E2E.
+    runs-on: ubuntu-latest
+    needs: unit
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Install Playwright Chromium
+        working-directory: ui
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: verify_all.sh
+        run: ./scripts/verify_all.sh --no-bench
+
+      - name: Upload Playwright traces on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-traces
+          path: ui/test-results

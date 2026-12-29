@@ -1,14 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { GitCompare } from 'lucide-react';
 import uPlot from 'uplot';
 import { HistogramRow } from '../types/api';
+import { pickSpikeWindowFromHistogram } from '../lib/arrowWorkerClient';
 
 interface HistogramChartProps {
   rows: HistogramRow[];
   onBrushRange?: (startISO: string, endISO: string) => void;
+  onQuickSpikeDiff?: (startISO: string, endISO: string) => void;
 }
 
 const SERIES_PALETTE: Record<string, { stroke: string; fill: string }> = {
   settled: { stroke: '#34d399', fill: 'rgba(52, 211, 153, 0.16)' },
+  completed: { stroke: '#34d399', fill: 'rgba(52, 211, 153, 0.16)' },
   approved: { stroke: '#34d399', fill: 'rgba(52, 211, 153, 0.16)' },
   OK: { stroke: '#34d399', fill: 'rgba(52, 211, 153, 0.16)' },
   STATUS_CODE_OK: { stroke: '#34d399', fill: 'rgba(52, 211, 153, 0.16)' },
@@ -18,6 +22,8 @@ const SERIES_PALETTE: Record<string, { stroke: string; fill: string }> = {
   quorum_reject: { stroke: '#e5a93c', fill: 'rgba(229, 169, 60, 0.26)' },
   timeout: { stroke: '#e5a93c', fill: 'rgba(229, 169, 60, 0.26)' },
   rail_timeout: { stroke: '#ef6461', fill: 'rgba(239, 100, 97, 0.30)' },
+  gateway_502_abandoned: { stroke: '#ef6461', fill: 'rgba(239, 100, 97, 0.32)' },
+  '502': { stroke: '#ef6461', fill: 'rgba(239, 100, 97, 0.32)' },
   declined: { stroke: '#ef6461', fill: 'rgba(239, 100, 97, 0.30)' },
   ERROR: { stroke: '#ef6461', fill: 'rgba(239, 100, 97, 0.30)' },
   STATUS_CODE_ERROR: { stroke: '#ef6461', fill: 'rgba(239, 100, 97, 0.30)' },
@@ -31,7 +37,11 @@ const FALLBACKS = [
   { stroke: '#ef6461', fill: 'rgba(239, 100, 97, 0.22)' },
 ];
 
-export const HistogramChart: React.FC<HistogramChartProps> = ({ rows, onBrushRange }) => {
+export const HistogramChart: React.FC<HistogramChartProps> = ({
+  rows,
+  onBrushRange,
+  onQuickSpikeDiff,
+}) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const plotRef = useRef<uPlot | null>(null);
   const [hoverInfo, setHoverInfo] = useState<{
@@ -157,16 +167,16 @@ export const HistogramChart: React.FC<HistogramChartProps> = ({ rows, onBrushRan
         ],
         setSelect: [
           (u) => {
-            if (u.select.width > 8 && onBrushRange) {
-              const minSec = u.posToVal(u.select.left, 'x');
-              const maxSec = u.posToVal(u.select.left + u.select.width, 'x');
+            if (u.select.width >= 4 && onBrushRange) {
+              const rawMin = u.posToVal(u.select.left, 'x');
+              const rawMax = u.posToVal(u.select.left + u.select.width, 'x');
+              const minSec = Math.min(rawMin, rawMax);
+              const maxSec = Math.max(rawMin, rawMax, minSec + 1);
               u.setSelect({ left: 0, width: 0, top: 0, height: 0 }, false);
-              if (maxSec > minSec + 1) {
-                onBrushRange(
-                  new Date(minSec * 1000).toISOString(),
-                  new Date(maxSec * 1000).toISOString(),
-                );
-              }
+              onBrushRange(
+                new Date(minSec * 1000).toISOString(),
+                new Date(maxSec * 1000).toISOString(),
+              );
             }
           },
         ],
@@ -193,20 +203,41 @@ export const HistogramChart: React.FC<HistogramChartProps> = ({ rows, onBrushRan
     };
   }, [prepared, onBrushRange]);
 
+  const handleSpikeDiffClick = () => {
+    const picked = pickSpikeWindowFromHistogram(rows);
+    const handler = onQuickSpikeDiff || onBrushRange;
+    if (!handler) return;
+    if (picked) {
+      handler(picked.startISO, picked.endISO);
+    } else {
+      const now = Date.now();
+      handler(new Date(now - 15 * 60_000).toISOString(), new Date(now).toISOString());
+    }
+  };
+
   if (prepared.seriesNames.length === 0) {
     return (
-      <div className="h-20 flex items-center justify-center text-[11px] text-[#666672] font-mono border-b border-[#202026] bg-[#0c0c0f]">
+      <div
+        data-testid="histogram-chart"
+        className="h-20 flex items-center justify-center text-[11px] text-[#666672] font-mono border-b border-[#202026] bg-[#0c0c0f]"
+      >
         no bucketed events in window
       </div>
     );
   }
 
   return (
-    <div className="bg-[#0c0c0f] border-b border-[#202026] px-3 pt-1.5 pb-1 shrink-0">
-      <div className="flex items-center justify-between text-[11px] font-mono mb-0.5">
+    <div
+      data-testid="histogram-chart"
+      className="bg-[#0c0c0f] border-b border-[#202026] px-3 pt-1.5 pb-1 shrink-0"
+    >
+      <div className="flex items-center justify-between gap-2 text-[11px] font-mono mb-0.5">
         <div className="flex items-center gap-3 flex-wrap">
           <span className="text-[#666672]">
-            volume <strong className="text-[#c8c8d0] font-medium">{prepared.totalEvents.toLocaleString()}</strong>
+            volume{' '}
+            <strong className="text-[#c8c8d0] font-medium">
+              {prepared.totalEvents.toLocaleString()}
+            </strong>
           </span>
           {prepared.seriesNames.map((name, i) => {
             const theme = SERIES_PALETTE[name] || FALLBACKS[i % FALLBACKS.length];
@@ -219,20 +250,41 @@ export const HistogramChart: React.FC<HistogramChartProps> = ({ rows, onBrushRan
           })}
         </div>
 
-        {hoverInfo ? (
-          <div className="flex items-center gap-3 text-[11px]">
-            <span className="text-[#787884]">{hoverInfo.ts}</span>
-            {hoverInfo.items.map((it) => (
-              <span key={it.name} style={{ color: it.color }}>
-                {it.name} <strong>{it.val.toLocaleString()}</strong>
-              </span>
-            ))}
-          </div>
-        ) : (
-          <span className="text-[10.5px] text-[#52525e] hidden sm:inline">drag chart to zoom window</span>
-        )}
+        <div className="flex items-center gap-2.5 shrink-0">
+          {hoverInfo ? (
+            <div className="hidden md:flex items-center gap-3 text-[11px]">
+              <span className="text-[#787884]">{hoverInfo.ts}</span>
+              {hoverInfo.items.map((it) => (
+                <span key={it.name} style={{ color: it.color }}>
+                  {it.name} <strong>{it.val.toLocaleString()}</strong>
+                </span>
+              ))}
+            </div>
+          ) : (
+            <span className="text-[10.5px] text-[#52525e] hidden sm:inline">
+              drag spike to diff root cause
+            </span>
+          )}
+
+          {(onQuickSpikeDiff || onBrushRange) && (
+            <button
+              type="button"
+              data-testid="histogram-spike-diff-btn"
+              onClick={handleSpikeDiffClick}
+              title="Run BubbleUp differential diagnosis against peak spike window"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#191611] hover:bg-[#242016] border border-[#3d311b] text-[#e5a93c] text-[10.5px] font-mono transition cursor-pointer"
+            >
+              <GitCompare className="w-3 h-3" />
+              Spike Diff
+            </button>
+          )}
+        </div>
       </div>
-      <div ref={containerRef} className="w-full overflow-hidden" />
+      <div
+        ref={containerRef}
+        data-testid="histogram-canvas-container"
+        className="w-full overflow-hidden"
+      />
     </div>
   );
 };

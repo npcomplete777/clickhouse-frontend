@@ -130,7 +130,7 @@ func injectGovernedTableSubquery(rawSQL string, cctx CompileContext, preds []str
 				if isNum && usesNumericAgg {
 					cols = append(cols, fmt.Sprintf("0.0 AS %s", quoteIdent(c.Name)))
 				} else {
-					cols = append(cols, fmt.Sprintf("'[REDACTED]' AS %s", quoteIdent(c.Name)))
+					cols = append(cols, fmt.Sprintf("%s AS %s", redactedLiteral(c.Name), quoteIdent(c.Name)))
 				}
 			} else {
 				cols = append(cols, quoteIdent(c.Name))
@@ -198,6 +198,23 @@ func compilePromQLPassThrough(input QueryInput, cctx CompileContext) (*CompileRe
 	}, nil
 }
 
+type compiledJoin struct {
+	alias      string
+	db         string
+	table      string
+	fullTarget string
+	sqlClause  string
+}
+
+type pipeScope struct {
+	cctx        CompileContext
+	srcDB       string
+	srcTable    string
+	colIndex    map[string]storage.ColumnPhysicalMeta
+	extendExprs map[string]string
+	joins       []compiledJoin
+}
+
 func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error) {
 	queryText := strings.TrimSpace(input.Query)
 	if queryText == "" && cctx.Lens != nil {
@@ -231,6 +248,46 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 	var whereClauses []string
 	var extendAliases []string
 	extendExprs := make(map[string]string)
+
+	// Pre-resolve joins so identifiers in any stage can resolve joined aliases cleanly.
+	var joins []compiledJoin
+	for _, st := range ast.Stages {
+		if st.Kind != StageJoin || st.Join == nil {
+			continue
+		}
+		alias := fmt.Sprintf("_j%d", len(joins)+1)
+		jDB := dbName
+		jTbl := st.Join.TargetTable
+		if strings.Contains(st.Join.TargetTable, ".") {
+			parts := strings.SplitN(st.Join.TargetTable, ".", 2)
+			jDB = parts[0]
+			jTbl = parts[1]
+		}
+		fullTarget := quoteIdent(jTbl)
+		if jDB != "" {
+			fullTarget = fmt.Sprintf("%s.%s", quoteIdent(jDB), quoteIdent(jTbl))
+		}
+		leftRef := resolveJoinKeyLeft(st.Join.LeftField, dbName, tableName, joins)
+		rightRef := resolveJoinKeyRight(st.Join.RightField, jDB, jTbl, alias)
+		clause := fmt.Sprintf("LEFT ANY JOIN %s AS %s ON %s = %s", fullTarget, alias, leftRef, rightRef)
+		joins = append(joins, compiledJoin{
+			alias:      alias,
+			db:         jDB,
+			table:      jTbl,
+			fullTarget: fullTarget,
+			sqlClause:  clause,
+		})
+		rewrites = append(rewrites, fmt.Sprintf("Compiled safe LEFT ANY JOIN %s AS %s", fullTarget, alias))
+	}
+
+	scope := &pipeScope{
+		cctx:        cctx,
+		srcDB:       dbName,
+		srcTable:    tableName,
+		colIndex:    colIndex,
+		extendExprs: extendExprs,
+		joins:       joins,
+	}
 
 	var projectStage *ProjectStage
 	var summarizeStage *SummarizeStage
@@ -280,7 +337,7 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 		case StageWhere:
 			conjuncts := splitConjuncts(st.Where.Expr)
 			for _, conj := range conjuncts {
-				sqlCond, canPrewhere := compileExpr(conj, cctx, colIndex, extendExprs)
+				sqlCond, canPrewhere := compileExpr(conj, scope)
 				if isMergeTree && canPrewhere {
 					prewhereClauses = append(prewhereClauses, sqlCond)
 					promotedCount++
@@ -289,9 +346,21 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 				}
 			}
 
+		case StageSearch:
+			if st.Search != nil && st.Search.Term != "" {
+				searchCond := compileSearchStage(st.Search.Term, scope, redacted)
+				if searchCond != "" {
+					whereClauses = append(whereClauses, searchCond)
+					rewrites = append(rewrites, fmt.Sprintf("Compiled case-insensitive multi-column search for %q", st.Search.Term))
+				}
+			}
+
+		case StageJoin:
+			// Pre-collected before stage walk.
+
 		case StageExtend:
 			for _, a := range st.Extend.Assignments {
-				sqlExpr, _ := compileExpr(a.Expr, cctx, colIndex, extendExprs)
+				sqlExpr, _ := compileExpr(a.Expr, scope)
 				extendAliases = append(extendAliases, a.Alias)
 				extendExprs[a.Alias] = sqlExpr
 			}
@@ -317,11 +386,12 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 	// 4. Build SELECT list
 	var selectCols []string
 	var groupByCols []string
+	selectAliases := make(map[string]bool)
 	timeBucketAlias := ""
 
 	if summarizeStage != nil {
 		for _, g := range summarizeStage.By {
-			gExpr, _ := compileExpr(g.Expr, cctx, colIndex, extendExprs)
+			gExpr, _ := compileExpr(g.Expr, scope)
 			if g.BinInterval != "" {
 				sec := parseDurationSeconds(g.BinInterval)
 				if sec <= 0 {
@@ -332,17 +402,23 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 					alias = "time_bucket"
 				}
 				timeBucketAlias = alias
+				selectAliases[strings.ToLower(alias)] = true
 				selectCols = append(selectCols, fmt.Sprintf("toStartOfInterval(%s, INTERVAL %d SECOND) AS %s", gExpr, sec, quoteIdent(alias)))
 				groupByCols = append(groupByCols, quoteIdent(alias))
 			} else if g.Alias != "" {
+				selectAliases[strings.ToLower(g.Alias)] = true
 				selectCols = append(selectCols, fmt.Sprintf("%s AS %s", gExpr, quoteIdent(g.Alias)))
 				groupByCols = append(groupByCols, quoteIdent(g.Alias))
 			} else {
 				alias := inferAlias(g.Expr)
 				if alias != "" && gExpr != quoteIdent(alias) {
+					selectAliases[strings.ToLower(alias)] = true
 					selectCols = append(selectCols, fmt.Sprintf("%s AS %s", gExpr, quoteIdent(alias)))
 					groupByCols = append(groupByCols, quoteIdent(alias))
 				} else {
+					if alias != "" {
+						selectAliases[strings.ToLower(alias)] = true
+					}
 					selectCols = append(selectCols, gExpr)
 					groupByCols = append(groupByCols, gExpr)
 				}
@@ -350,29 +426,48 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 		}
 
 		for _, ag := range summarizeStage.Aggs {
-			aggSQL := compileAgg(ag, cctx, colIndex, extendExprs)
+			aggSQL := compileAgg(ag, scope)
+			selectAliases[strings.ToLower(ag.Alias)] = true
 			selectCols = append(selectCols, fmt.Sprintf("%s AS %s", aggSQL, quoteIdent(ag.Alias)))
 		}
 	} else if projectStage != nil {
 		for _, pf := range projectStage.Fields {
-			if pf.Expr.Kind == ExprIdent && redacted[strings.ToLower(pf.Expr.Ident)] {
-				selectCols = append(selectCols, fmt.Sprintf("'[REDACTED]' AS %s", quoteIdent(pf.Expr.Ident)))
-				continue
+			if pf.Expr.Kind == ExprIdent {
+				rawName := pf.Expr.Ident
+				baseName := rawName
+				if idx := strings.LastIndexByte(rawName, '.'); idx != -1 {
+					baseName = rawName[idx+1:]
+				}
+				if redacted[strings.ToLower(rawName)] || redacted[strings.ToLower(baseName)] {
+					alias := pf.Alias
+					if alias == "" {
+						alias = baseName
+					}
+					selectAliases[strings.ToLower(alias)] = true
+					selectCols = append(selectCols, fmt.Sprintf("%s AS %s", redactedLiteral(alias), quoteIdent(alias)))
+					continue
+				}
 			}
-			fSQL, _ := compileExpr(pf.Expr, cctx, colIndex, extendExprs)
+			fSQL, _ := compileExpr(pf.Expr, scope)
 			if pf.Alias != "" {
+				selectAliases[strings.ToLower(pf.Alias)] = true
 				selectCols = append(selectCols, fmt.Sprintf("%s AS %s", fSQL, quoteIdent(pf.Alias)))
 			} else if alias := inferAlias(pf.Expr); alias != "" && fSQL != quoteIdent(alias) {
+				selectAliases[strings.ToLower(alias)] = true
 				selectCols = append(selectCols, fmt.Sprintf("%s AS %s", fSQL, quoteIdent(alias)))
 			} else {
+				if alias := inferAlias(pf.Expr); alias != "" {
+					selectAliases[strings.ToLower(alias)] = true
+				}
 				selectCols = append(selectCols, fSQL)
 			}
 		}
 	} else {
 		if cctx.Physical != nil && len(cctx.Physical.Columns) > 0 {
 			for _, col := range cctx.Physical.Columns {
+				selectAliases[strings.ToLower(col.Name)] = true
 				if redacted[strings.ToLower(col.Name)] {
-					selectCols = append(selectCols, fmt.Sprintf("'[REDACTED]' AS %s", quoteIdent(col.Name)))
+					selectCols = append(selectCols, fmt.Sprintf("%s AS %s", redactedLiteral(col.Name), quoteIdent(col.Name)))
 				} else if col.IsJSON {
 					selectCols = append(selectCols, fmt.Sprintf("toJSONString(%s) AS %s", qualifySrc(col.Name), quoteIdent(col.Name)))
 				} else {
@@ -383,6 +478,7 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 			selectCols = append(selectCols, "_src.*")
 		}
 		for _, alias := range extendAliases {
+			selectAliases[strings.ToLower(alias)] = true
 			selectCols = append(selectCols, fmt.Sprintf("%s AS %s", extendExprs[alias], quoteIdent(alias)))
 		}
 	}
@@ -394,6 +490,10 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 	sqlBuilder.WriteString("\nFROM ")
 	sqlBuilder.WriteString(fullTable)
 	sqlBuilder.WriteString(" AS _src")
+	for _, j := range joins {
+		sqlBuilder.WriteString("\n")
+		sqlBuilder.WriteString(j.sqlClause)
+	}
 
 	if len(prewhereClauses) > 0 {
 		sqlBuilder.WriteString("\nPREWHERE ")
@@ -416,7 +516,7 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 			if !o.Desc {
 				dir = "ASC"
 			}
-			orders = append(orders, fmt.Sprintf("%s %s", resolveSortIdent(o.Field, cctx, colIndex, extendExprs), dir))
+			orders = append(orders, fmt.Sprintf("%s %s", resolveSortIdent(o.Field, scope, selectAliases), dir))
 		}
 		sqlBuilder.WriteString("\nORDER BY ")
 		sqlBuilder.WriteString(strings.Join(orders, ", "))
@@ -427,7 +527,11 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 			sqlBuilder.WriteString(fmt.Sprintf("\nORDER BY %s DESC", quoteIdent(summarizeStage.Aggs[0].Alias)))
 		}
 	} else if tsCol != "" {
-		sqlBuilder.WriteString(fmt.Sprintf("\nORDER BY %s DESC", quoteIdent(tsCol)))
+		if len(joins) > 0 {
+			sqlBuilder.WriteString(fmt.Sprintf("\nORDER BY %s DESC", qualifySrc(tsCol)))
+		} else {
+			sqlBuilder.WriteString(fmt.Sprintf("\nORDER BY %s DESC", quoteIdent(tsCol)))
+		}
 	}
 
 	// 7. LIMIT guardrail
@@ -446,7 +550,7 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 	// 8. Companion histogram SQL when dataset is time-indexed and not already aggregated
 	histSQL := ""
 	if tsCol != "" && summarizeStage == nil {
-		histSQL = buildHistogramSQL(fullTable, tsCol, cctx, prewhereClauses, whereClauses)
+		histSQL = buildHistogramSQL(fullTable, tsCol, cctx, joins, prewhereClauses, whereClauses)
 	}
 
 	return &CompileResult{
@@ -459,7 +563,7 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 	}, nil
 }
 
-func buildHistogramSQL(fullTable, tsCol string, cctx CompileContext, prewhereClauses, whereClauses []string) string {
+func buildHistogramSQL(fullTable, tsCol string, cctx CompileContext, joins []compiledJoin, prewhereClauses, whereClauses []string) string {
 	start := cctx.StartTime
 	end := cctx.EndTime
 	if end.IsZero() {
@@ -491,6 +595,10 @@ func buildHistogramSQL(fullTable, tsCol string, cctx CompileContext, prewhereCla
 	sb.WriteString("\nFROM ")
 	sb.WriteString(fullTable)
 	sb.WriteString(" AS _src")
+	for _, j := range joins {
+		sb.WriteString("\n")
+		sb.WriteString(j.sqlClause)
+	}
 	if len(prewhereClauses) > 0 {
 		sb.WriteString("\nPREWHERE ")
 		sb.WriteString(strings.Join(prewhereClauses, " AND "))
@@ -531,7 +639,133 @@ func computeHistogramStepSeconds(start, end time.Time) int {
 	}
 }
 
-func compileAgg(ag AggSpec, cctx CompileContext, colIndex map[string]storage.ColumnPhysicalMeta, extendExprs map[string]string) string {
+func compileSearchStage(term string, scope *pipeScope, redacted map[string]bool) string {
+	quotedTerm := quoteSQLString(term)
+	seen := make(map[string]bool)
+	var cols []string
+
+	lookupPhys := func(name string) (string, bool) {
+		if scope.cctx.Physical == nil || len(scope.colIndex) == 0 {
+			return name, true
+		}
+		if c, ok := scope.colIndex[name]; ok {
+			if c.IsJSON || c.IsMap {
+				return "", false
+			}
+			return c.Name, true
+		}
+		for _, c := range scope.colIndex {
+			if strings.EqualFold(c.Name, name) {
+				if c.IsJSON || c.IsMap {
+					return "", false
+				}
+				return c.Name, true
+			}
+		}
+		return "", false
+	}
+
+	addCol := func(name string) {
+		if name == "" || redacted[strings.ToLower(name)] {
+			return
+		}
+		resolved, ok := lookupPhys(name)
+		if !ok || resolved == "" {
+			return
+		}
+		lower := strings.ToLower(resolved)
+		if seen[lower] || redacted[lower] {
+			return
+		}
+		seen[lower] = true
+		cols = append(cols, resolved)
+	}
+
+	if scope.cctx.Lens != nil {
+		addCol(scope.cctx.Lens.Fields.Body)
+		addCol(scope.cctx.Lens.Fields.Service)
+	}
+
+	maxCols := 4
+	if len(cols) > 0 {
+		maxCols = 5
+	}
+
+	if scope.cctx.Physical != nil {
+		// First prefer non-ID non-JSON String columns (e.g. payment_gateway, region, severity_text, tool_error)
+		for _, c := range scope.cctx.Physical.Columns {
+			if len(cols) >= maxCols {
+				break
+			}
+			if c.IsJSON || c.IsMap || !strings.Contains(c.Type, "String") {
+				continue
+			}
+			if strings.HasSuffix(strings.ToLower(c.Name), "_id") {
+				continue
+			}
+			addCol(c.Name)
+		}
+		// Fallback to any remaining non-JSON String columns (including *_id) if still under cap
+		for _, c := range scope.cctx.Physical.Columns {
+			if len(cols) >= 4 && len(cols) > 0 {
+				break
+			}
+			if c.IsJSON || c.IsMap || !strings.Contains(c.Type, "String") {
+				continue
+			}
+			addCol(c.Name)
+		}
+		// Safe fallback on first non-JSON/Map column if table has no String columns at all
+		if len(cols) == 0 {
+			for _, c := range scope.cctx.Physical.Columns {
+				if !c.IsJSON && !c.IsMap && !redacted[strings.ToLower(c.Name)] {
+					addCol(c.Name)
+					break
+				}
+			}
+		}
+	}
+
+	if len(cols) == 0 {
+		return fmt.Sprintf("positionCaseInsensitive(formatRowNoNewline('TabSeparated', _src.*), %s) > 0", quotedTerm)
+	}
+
+	var disjuncts []string
+	for _, col := range cols {
+		disjuncts = append(disjuncts, fmt.Sprintf("positionCaseInsensitive(toString(%s), %s) > 0", qualifySrc(col), quotedTerm))
+	}
+	if len(disjuncts) == 1 {
+		return disjuncts[0]
+	}
+	return "(" + strings.Join(disjuncts, " OR ") + ")"
+}
+
+func resolveJoinKeyLeft(raw string, srcDB, srcTable string, priorJoins []compiledJoin) string {
+	for _, pj := range priorJoins {
+		for _, pref := range []string{pj.db + "." + pj.table + ".", pj.table + ".", pj.alias + "."} {
+			if len(raw) > len(pref) && strings.EqualFold(raw[:len(pref)], pref) {
+				return fmt.Sprintf("%s.%s", pj.alias, quoteIdent(raw[len(pref):]))
+			}
+		}
+	}
+	for _, pref := range []string{srcDB + "." + srcTable + ".", srcTable + ".", "_src."} {
+		if len(raw) > len(pref) && strings.EqualFold(raw[:len(pref)], pref) {
+			return qualifySrc(raw[len(pref):])
+		}
+	}
+	return qualifySrc(raw)
+}
+
+func resolveJoinKeyRight(raw string, joinDB, joinTable, alias string) string {
+	for _, pref := range []string{joinDB + "." + joinTable + ".", joinTable + ".", alias + "."} {
+		if len(raw) > len(pref) && strings.EqualFold(raw[:len(pref)], pref) {
+			return fmt.Sprintf("%s.%s", alias, quoteIdent(raw[len(pref):]))
+		}
+	}
+	return fmt.Sprintf("%s.%s", alias, quoteIdent(raw))
+}
+
+func compileAgg(ag AggSpec, scope *pipeScope) string {
 	var compiledArgs []string
 	for idx, argExpr := range ag.Args {
 		// Only coerce the first value argument of numeric aggregations (not boolean filter conditions in sumIf/avgIf!)
@@ -539,7 +773,7 @@ func compileAgg(ag AggSpec, cctx CompileContext, colIndex map[string]storage.Col
 		if idx == 0 {
 			fnHint = strings.ToLower(ag.Func)
 		}
-		aSQL, _ := compileNumericOrRawExpr(argExpr, cctx, colIndex, extendExprs, fnHint)
+		aSQL, _ := compileNumericOrRawExpr(argExpr, scope, fnHint)
 		compiledArgs = append(compiledArgs, aSQL)
 	}
 	joined := strings.Join(compiledArgs, ", ")
@@ -561,15 +795,15 @@ func compileAgg(ag AggSpec, cctx CompileContext, colIndex map[string]storage.Col
 	}
 }
 
-func compileNumericOrRawExpr(e Expr, cctx CompileContext, colIndex map[string]storage.ColumnPhysicalMeta, extendExprs map[string]string, fn string) (string, bool) {
+func compileNumericOrRawExpr(e Expr, scope *pipeScope, fn string) (string, bool) {
 	needsNum := fn == "sum" || fn == "sumif" || fn == "avg" || fn == "avgif" || fn == "quantile" || fn == "quantiletdigest" || fn == "stddevpop"
 	if needsNum && e.Kind == ExprIdent {
-		if _, isDirect := colIndex[e.Ident]; !isDirect {
-			rawExpr, _ := resolveIdent(e.Ident, cctx, colIndex, extendExprs, true)
+		if _, isDirect := scope.colIndex[e.Ident]; !isDirect {
+			rawExpr, _ := resolveIdent(e.Ident, scope, true)
 			return rawExpr, false
 		}
 	}
-	return compileExpr(e, cctx, colIndex, extendExprs)
+	return compileExpr(e, scope)
 }
 
 func splitConjuncts(e Expr) []Expr {
@@ -579,10 +813,10 @@ func splitConjuncts(e Expr) []Expr {
 	return []Expr{e}
 }
 
-func compileExpr(e Expr, cctx CompileContext, colIndex map[string]storage.ColumnPhysicalMeta, extendExprs map[string]string) (string, bool) {
+func compileExpr(e Expr, scope *pipeScope) (string, bool) {
 	switch e.Kind {
 	case ExprIdent:
-		return resolveIdent(e.Ident, cctx, colIndex, extendExprs, false)
+		return resolveIdent(e.Ident, scope, false)
 
 	case ExprString:
 		return quoteSQLString(e.Str), false
@@ -604,7 +838,7 @@ func compileExpr(e Expr, cctx CompileContext, colIndex map[string]storage.Column
 		return fmt.Sprintf("INTERVAL %d SECOND", sec), false
 
 	case ExprUnary:
-		sub, subPre := compileExpr(*e.Left, cctx, colIndex, extendExprs)
+		sub, subPre := compileExpr(*e.Left, scope)
 		switch e.Op {
 		case "is null":
 			return fmt.Sprintf("(%s IS NULL OR toString(%s) = '')", sub, sub), subPre
@@ -617,10 +851,10 @@ func compileExpr(e Expr, cctx CompileContext, colIndex map[string]storage.Column
 		}
 
 	case ExprIn:
-		lhs, lhsPre := compileExpr(*e.Left, cctx, colIndex, extendExprs)
+		lhs, lhsPre := compileExpr(*e.Left, scope)
 		var items []string
 		for _, it := range e.List {
-			itSQL, _ := compileExpr(it, cctx, colIndex, extendExprs)
+			itSQL, _ := compileExpr(it, scope)
 			items = append(items, itSQL)
 		}
 		return fmt.Sprintf("%s IN (%s)", lhs, strings.Join(items, ", ")), lhsPre
@@ -632,7 +866,7 @@ func compileExpr(e Expr, cctx CompileContext, colIndex map[string]storage.Column
 		}
 		var args []string
 		for _, a := range e.Args {
-			aSQL, _ := compileExpr(a, cctx, colIndex, extendExprs)
+			aSQL, _ := compileExpr(a, scope)
 			args = append(args, aSQL)
 		}
 		return fmt.Sprintf("%s(%s)", e.Func, strings.Join(args, ", ")), false
@@ -642,11 +876,11 @@ func compileExpr(e Expr, cctx CompileContext, colIndex map[string]storage.Column
 		var lhs string
 		var lhsPre bool
 		if e.Left != nil && e.Left.Kind == ExprIdent {
-			lhs, lhsPre = resolveIdent(e.Left.Ident, cctx, colIndex, extendExprs, wantNumericLHS)
+			lhs, lhsPre = resolveIdent(e.Left.Ident, scope, wantNumericLHS)
 		} else {
-			lhs, lhsPre = compileExpr(*e.Left, cctx, colIndex, extendExprs)
+			lhs, lhsPre = compileExpr(*e.Left, scope)
 		}
-		rhs, rhsPre := compileExpr(*e.Right, cctx, colIndex, extendExprs)
+		rhs, rhsPre := compileExpr(*e.Right, scope)
 
 		switch e.Op {
 		case "==":
@@ -678,35 +912,67 @@ func compileExpr(e Expr, cctx CompileContext, colIndex map[string]storage.Column
 	return "1", false
 }
 
-func resolveIdent(ident string, cctx CompileContext, colIndex map[string]storage.ColumnPhysicalMeta, extendExprs map[string]string, numericHint bool) (string, bool) {
-	if ext, ok := extendExprs[ident]; ok {
+func resolveIdent(ident string, scope *pipeScope, numericHint bool) (string, bool) {
+	if ext, ok := scope.extendExprs[ident]; ok {
 		return ext, false
 	}
 
-	if col, ok := colIndex[ident]; ok {
+	// 1. Joined table alias / name prefix resolution (e.g. orders_wide.order_total_cents, commerce.orders_wide.order_total_cents, _j1.order_total_cents)
+	if strings.Contains(ident, ".") && len(scope.joins) > 0 {
+		for _, j := range scope.joins {
+			for _, pref := range []string{j.db + "." + j.table + ".", j.table + ".", j.alias + "."} {
+				if len(ident) > len(pref) && strings.EqualFold(ident[:len(pref)], pref) {
+					rest := ident[len(pref):]
+					if strings.Contains(rest, ".") {
+						var segs []string
+						for _, seg := range strings.Split(rest, ".") {
+							segs = append(segs, quoteIdent(seg))
+						}
+						raw := fmt.Sprintf("%s.%s", j.alias, strings.Join(segs, "."))
+						if numericHint {
+							return fmt.Sprintf("toFloat64OrZero(coalesce(toString(%s), ''))", raw), false
+						}
+						return raw, false
+					}
+					return fmt.Sprintf("%s.%s", j.alias, quoteIdent(rest)), false
+				}
+			}
+		}
+	}
+
+	// 2. Explicit source table / _src prefix resolution
+	if strings.Contains(ident, ".") {
+		for _, pref := range []string{scope.srcDB + "." + scope.srcTable + ".", scope.srcTable + ".", "_src."} {
+			if pref != "." && pref != ".." && len(ident) > len(pref) && strings.EqualFold(ident[:len(pref)], pref) {
+				return resolveIdent(ident[len(pref):], scope, numericHint)
+			}
+		}
+	}
+
+	if col, ok := scope.colIndex[ident]; ok {
 		return qualifySrc(col.Name), isPrewhereEligibleColumn(col)
 	}
-	for _, col := range colIndex {
+	for _, col := range scope.colIndex {
 		if strings.EqualFold(col.Name, ident) {
 			return qualifySrc(col.Name), isPrewhereEligibleColumn(col)
 		}
 	}
 
-	if strings.Contains(ident, ".") && cctx.Lens != nil && len(cctx.Lens.AttributeBags) > 0 {
+	if strings.Contains(ident, ".") && scope.cctx.Lens != nil && len(scope.cctx.Lens.AttributeBags) > 0 {
 		parts := strings.SplitN(ident, ".", 2)
 		prefix := parts[0]
 		subKey := parts[1]
 
 		var matchedBag *semantic.AttributeBag
-		for i := range cctx.Lens.AttributeBags {
-			b := &cctx.Lens.AttributeBags[i]
+		for i := range scope.cctx.Lens.AttributeBags {
+			b := &scope.cctx.Lens.AttributeBags[i]
 			if strings.EqualFold(b.Column, prefix) || (b.Prefix != "" && strings.EqualFold(b.Prefix, prefix)) {
 				matchedBag = b
 				break
 			}
 		}
 		if matchedBag == nil && (strings.EqualFold(prefix, "attributes") || strings.EqualFold(prefix, "attr") || strings.EqualFold(prefix, "attrs")) {
-			matchedBag = &cctx.Lens.AttributeBags[0]
+			matchedBag = &scope.cctx.Lens.AttributeBags[0]
 		}
 
 		if matchedBag != nil {
@@ -717,7 +983,7 @@ func resolveIdent(ident string, cctx CompileContext, colIndex map[string]storage
 
 	if strings.Contains(ident, ".") {
 		parts := strings.SplitN(ident, ".", 2)
-		if col, ok := colIndex[parts[0]]; ok {
+		if col, ok := scope.colIndex[parts[0]]; ok {
 			if col.IsJSON {
 				return compileAttributeAccess(semantic.AttributeBag{Column: col.Name, Storage: semantic.StorageNativeJSON}, parts[1], numericHint), false
 			}
@@ -759,13 +1025,21 @@ func compileAttributeAccess(bag semantic.AttributeBag, keyPath string, numericHi
 	}
 }
 
-func resolveSortIdent(field string, cctx CompileContext, colIndex map[string]storage.ColumnPhysicalMeta, extendExprs map[string]string) string {
-	if _, ok := extendExprs[field]; ok {
+func resolveSortIdent(field string, scope *pipeScope, selectAliases map[string]bool) string {
+	if _, ok := scope.extendExprs[field]; ok {
+		return quoteIdent(field)
+	}
+	if selectAliases[strings.ToLower(field)] {
 		return quoteIdent(field)
 	}
 	if strings.Contains(field, ".") {
-		expr, _ := resolveIdent(field, cctx, colIndex, extendExprs, false)
+		expr, _ := resolveIdent(field, scope, false)
 		return expr
+	}
+	if len(scope.joins) > 0 {
+		if col, ok := scope.colIndex[field]; ok {
+			return qualifySrc(col.Name)
+		}
 	}
 	return quoteIdent(field)
 }
@@ -972,4 +1246,13 @@ func quoteSQLString(val string) string {
 	escaped := strings.ReplaceAll(val, "\\", "\\\\")
 	escaped = strings.ReplaceAll(escaped, "'", "\\'")
 	return "'" + escaped + "'"
+}
+
+// redactedLiteral returns the masking literal for a policy-redacted column. Email-like columns
+// get a dedicated marker so masking is consistent with the EE SQL AST rewriter.
+func redactedLiteral(colName string) string {
+	if strings.Contains(strings.ToLower(colName), "email") {
+		return "'[REDACTED_EMAIL]'"
+	}
+	return "'[REDACTED]'"
 }

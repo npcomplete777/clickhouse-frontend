@@ -1,0 +1,10 @@
+<clickhouse>
+    <profiles>
+        <default>
+            <allow_experimental_json_type>1</allow_experimental_json_type>
+            <enable_json_type>1</enable_json_type>
+            <allow_experimental_time_series_table>1</allow_experimental_time_series_table>
+            <log_queries>1</log_queries>
+        </default>
+    </profiles>
+</clickhouse>

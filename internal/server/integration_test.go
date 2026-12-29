@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/npcomplete777/clickhouse-frontend/internal/livetest"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -32,13 +35,23 @@ func TestLiveClickHouseEndToEndPipeline(t *testing.T) {
 	localProv, _ := localchdb.NewProvider(t.TempDir())
 	byocProv := byoc.NewProvider()
 
+	chAddr := os.Getenv("GRANULE_CH_NATIVE")
+	if chAddr == "" {
+		chAddr = "127.0.0.1:19000"
+		if c, dErr := net.DialTimeout("tcp", chAddr, 300*time.Millisecond); dErr == nil {
+			_ = c.Close()
+		} else {
+			chAddr = "127.0.0.1:9000"
+		}
+	}
+
 	ctx := context.Background()
 	err = store.UpsertConnection(ctx, storage.ConnectionConfig{
 		ID:        "default",
 		Name:      "Meridian ClickHouse 25.12",
 		Mode:      storage.ModeLocalChDB,
 		Protocol:  "native",
-		Endpoints: []string{"127.0.0.1:9000"},
+		Endpoints: []string{chAddr},
 		Database:  "meridian",
 		Auth:      storage.AuthCredentials{Username: "default"},
 		ReadOnly:  false,
@@ -63,7 +76,7 @@ func TestLiveClickHouseEndToEndPipeline(t *testing.T) {
 
 	conn, _, err := srv.GetEngineConn(ctx, "default")
 	if err != nil {
-		t.Skipf("skipping live ClickHouse integration test (127.0.0.1:9000 unreachable): %v", err)
+		livetest.Unavailable(t, "ClickHouse "+chAddr, err)
 	}
 	wConn := conn.(storage.WritableEngineConn)
 	// Clean legacy demo DB if present

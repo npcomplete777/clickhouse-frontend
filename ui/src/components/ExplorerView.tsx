@@ -9,8 +9,13 @@ import {
   Plus,
   Square,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import {
+  ArrowWireMetrics,
+  ArrowWireProgress,
+  BubbleUpDimensionDiff,
+  BubbleUpResult,
   DatasetLens,
   ExecutionEvent,
   HistogramRow,
@@ -24,12 +29,13 @@ import {
 import { api } from '../lib/api';
 import {
   appendPipedFilter,
-  ArrowColumnInfo,
   ArrowColumnStore,
   ColumnFacetSummary,
   formatBytes,
   triggerBrowserDownload,
 } from '../lib/arrowClient';
+import { columnBadgeForMeta, rankFacetCandidates } from '../lib/arrowWorkerClient';
+import { CanvasEventGrid } from './CanvasEventGrid';
 import { HistogramChart } from './HistogramChart';
 import { AggregationChart } from './AggregationChart';
 import { PatternsTable } from './PatternsTable';
@@ -50,43 +56,48 @@ interface ExplorerViewProps {
   onToast: (msg: string) => void;
 }
 
-const ROW_HEIGHT = 31;
-
-function shortTypeTag(chType: string): string {
-  if (chType.includes('DateTime')) return 'ts';
-  if (chType.includes('LowCardinality')) return 'dict';
-  if (chType === 'JSON' || chType.startsWith('JSON(')) return 'json';
-  if (chType.startsWith('Map(')) return 'map';
-  if (chType.startsWith('Float') || chType.startsWith('Decimal')) return 'f64';
-  if (chType.startsWith('UInt8')) return 'u8';
-  if (chType.startsWith('UInt') || chType.startsWith('Int')) return 'i64';
-  return 'str';
+function defaultAnomalyPredicateForLens(lens: DatasetLens | null): string {
+  if (!lens) return 'status == "ERROR"';
+  if (lens.table === 'orders_wide' || lens.table === 'commerce.orders_wide') {
+    return 'checkout_status == "gateway_502_abandoned"';
+  }
+  if (lens.table === 'traces' || lens.table === 'otel.traces') {
+    return 'status_code == "ERROR"';
+  }
+  if (lens.table === 'logs' || lens.table === 'otel.logs') {
+    return 'severity_text == "ERROR"';
+  }
+  if (lens.table === 'agent_runs' || lens.table === 'genai.agent_runs') {
+    return 'status == "error"';
+  }
+  if (lens.table === 'settlement_ledger') {
+    return 'settlement_status == "rail_timeout"';
+  }
+  if (lens.kind === 'logs') return 'level == "ERROR"';
+  return 'duration_ms >= 800';
 }
 
-function formatStructuredCellPreview(raw: string): string {
-  if (!raw || (!raw.startsWith('{') && !raw.startsWith('['))) return raw;
-  try {
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const pairs: string[] = [];
-      const walk = (obj: Record<string, unknown>, prefix = '') => {
-        for (const [k, v] of Object.entries(obj)) {
-          if (pairs.length >= 4) return;
-          const path = prefix ? `${prefix}.${k}` : k;
-          if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
-            walk(v as Record<string, unknown>, path);
-          } else {
-            pairs.push(`${path}=${String(v)}`);
-          }
-        }
-      };
-      walk(parsed as Record<string, unknown>);
-      return pairs.join('  ');
-    }
-  } catch {
-    return raw;
+function insertRawPipedWhere(query: string, pipedFilter: string, dim: BubbleUpDimensionDiff): string {
+  const cleanFilter = (pipedFilter || '').trim();
+  if (!cleanFilter) {
+    return appendPipedFilter(query, dim.field, '==', dim.top_divergent);
   }
-  return raw;
+  // Normalize single '=' if backend emitted `field = "val"`, preserving `==`, `!=`, `>=`, `<=`
+  const normalized = cleanFilter.replace(/([^=!<>])=([^=])/g, '$1==$2');
+  const clause = normalized.startsWith('| where ') ? normalized : `| where ${normalized}`;
+  const lines = query
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return clause;
+  if (lines.includes(clause)) return lines.join('\n');
+
+  let insertIdx = lines[0].startsWith('|') ? 0 : 1;
+  while (insertIdx < lines.length && lines[insertIdx].toLowerCase().startsWith('| where ')) {
+    insertIdx++;
+  }
+  lines.splice(insertIdx, 0, clause);
+  return lines.join('\n');
 }
 
 export const ExplorerView: React.FC<ExplorerViewProps> = ({
@@ -118,6 +129,8 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   const [arrowStore, setArrowStore] = useState<ArrowColumnStore | null>(null);
   const [arrowBytes, setArrowBytes] = useState<number>(0);
   const [execElapsedMs, setExecElapsedMs] = useState<number>(0);
+  const [wireMetrics, setWireMetrics] = useState<ArrowWireMetrics | null>(null);
+  const [wireProgress, setWireProgress] = useState<ArrowWireProgress | null>(null);
   const [liveProgress, setLiveProgress] = useState<ExecutionEvent | null>(null);
   const [isExecuting, setIsExecuting] = useState<boolean>(false);
   const [execError, setExecError] = useState<string | null>(null);
@@ -125,12 +138,18 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
 
   const [histogramRows, setHistogramRows] = useState<HistogramRow[]>([]);
   const [selectedRowIdx, setSelectedRowIdx] = useState<number | null>(null);
-  const [scrollTop, setScrollTop] = useState<number>(0);
   const [showFacets, setShowFacets] = useState<boolean>(true);
   const [surfaceView, setSurfaceView] = useState<'rows' | 'patterns'>('rows');
   const [patternsResult, setPatternsResult] = useState<PatternClusterResult | null>(null);
   const [loadingPatterns, setLoadingPatterns] = useState<boolean>(false);
   const [emptyBounds, setEmptyBounds] = useState<LensTimeBounds | null>(null);
+
+  // Brush-to-Diff inline BubbleUp state
+  const [brushWindow, setBrushWindow] = useState<{ start: string; end: string } | null>(null);
+  const [brushDiffResult, setBrushDiffResult] = useState<BubbleUpResult | null>(null);
+  const [brushDiffLoading, setBrushDiffLoading] = useState<boolean>(false);
+  const [brushDiffError, setBrushDiffError] = useState<string | null>(null);
+  const brushAbortRef = useRef<AbortController | null>(null);
 
   const [addingFilter, setAddingFilter] = useState<boolean>(false);
   const [newFilterField, setNewFilterField] = useState<string>('');
@@ -142,10 +161,10 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
 
   // Prevents lens-change effect from clobbering an explicit cross-lens SavedView or CommandPalette load
   const pendingCrossLensRef = useRef<string | null>(null);
-
+  // Which lens the current queryText was authored for. Auto-run is gated on this matching the
+  // active lens so a lens switch never executes the previous lens's query against the new table.
+  const [queryLensId, setQueryLensId] = useState<string>('');
   const abortRef = useRef<AbortController | null>(null);
-  const gridViewportRef = useRef<HTMLDivElement | null>(null);
-  const [viewportHeight, setViewportHeight] = useState<number>(460);
 
   // Initialize default query when lens changes manually
   useEffect(() => {
@@ -155,11 +174,19 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
       return;
     }
     if (externalQueryPatch && externalQueryPatch.lensId === activeLens.id) return;
-    const def = activeLens.default_query || `${activeLens.table}\n| limit 200`;
+    const qualified =
+      activeLens.database && !activeLens.table.includes('.')
+        ? `${activeLens.database}.${activeLens.table}`
+        : activeLens.table;
+    const def = activeLens.default_query || `${qualified}\n| limit 200`;
     setQueryMode('piped');
     setQueryText(def);
+    setQueryLensId(activeLens.id);
     setSelectedRowIdx(null);
     setCustomWindow(null);
+    setBrushWindow(null);
+    setBrushDiffResult(null);
+    setBrushDiffError(null);
   }, [activeLens?.id]);
 
   // Apply external query patches (from CommandPalette, Runbook, or Cohort Diff)
@@ -171,20 +198,9 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
     }
     setQueryMode('piped');
     setQueryText(externalQueryPatch.query);
+    setQueryLensId(externalQueryPatch.lensId || activeLensId);
     setSelectedRowIdx(null);
   }, [externalQueryPatch]);
-
-  useEffect(() => {
-    const el = gridViewportRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver(() => {
-      if (gridViewportRef.current) {
-        setViewportHeight(Math.max(gridViewportRef.current.clientHeight, 240));
-      }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
 
   // Keyboard ArrowUp / ArrowDown row stepping when a record is open in the inspector
   useEffect(() => {
@@ -194,18 +210,10 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
       if (e.key === 'ArrowDown') {
         e.preventDefault();
-        setSelectedRowIdx((prev) => {
-          const next = Math.min((prev ?? 0) + 1, arrowStore.numRows - 1);
-          ensureRowVisible(next);
-          return next;
-        });
+        setSelectedRowIdx((prev) => Math.min((prev ?? 0) + 1, arrowStore.numRows - 1));
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
-        setSelectedRowIdx((prev) => {
-          const next = Math.max((prev ?? 0) - 1, 0);
-          ensureRowVisible(next);
-          return next;
-        });
+        setSelectedRowIdx((prev) => Math.max((prev ?? 0) - 1, 0));
       } else if (e.key === 'Escape') {
         setSelectedRowIdx(null);
       }
@@ -213,18 +221,6 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [selectedRowIdx, arrowStore]);
-
-  const ensureRowVisible = (rowIdx: number) => {
-    const vp = gridViewportRef.current;
-    if (!vp) return;
-    const rowTop = rowIdx * ROW_HEIGHT;
-    const rowBottom = rowTop + ROW_HEIGHT + 34;
-    if (rowTop < vp.scrollTop) {
-      vp.scrollTop = rowTop;
-    } else if (rowBottom > vp.scrollTop + vp.clientHeight) {
-      vp.scrollTop = rowBottom - vp.clientHeight;
-    }
-  };
 
   // Debounced Pre-Flight EXPLAIN indexes = 1 analysis
   useEffect(() => {
@@ -262,7 +258,12 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   }, [activeLens?.id, queryMode, queryText, lookback, customWindow, governance]);
 
   const executeQuery = useCallback(
-    async (overrideText?: string, overrideMode?: QueryMode, overrideDatasetId?: string, overrideLookback?: string) => {
+    async (
+      overrideText?: string,
+      overrideMode?: QueryMode,
+      overrideDatasetId?: string,
+      overrideLookback?: string,
+    ) => {
       const targetDatasetId = overrideDatasetId || activeLens?.id;
       if (!targetDatasetId) return;
       const q = overrideText ?? queryText;
@@ -279,6 +280,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
       setIsExecuting(true);
       setExecError(null);
       setLiveProgress(null);
+      setWireProgress(null);
 
       try {
         const [arrowRes, histRes] = await Promise.all([
@@ -296,6 +298,13 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             governance,
             (ev) => setLiveProgress(ev),
             ac.signal,
+            (wp) => {
+              setWireProgress(wp);
+              if (wp.preflight) {
+                setPreflight(wp.preflight);
+                setPreflightError(null);
+              }
+            },
           ),
           m === 'piped'
             ? api
@@ -318,9 +327,12 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
         setArrowStore(arrowRes.store);
         setArrowBytes(arrowRes.byteLength);
         setExecElapsedMs(arrowRes.elapsedMs);
+        setWireMetrics(arrowRes.metrics);
+        if (arrowRes.preflight) {
+          setPreflight(arrowRes.preflight);
+          setPreflightError(null);
+        }
         setHistogramRows(histRes.rows || []);
-        setScrollTop(0);
-        if (gridViewportRef.current) gridViewportRef.current.scrollTop = 0;
 
         // If 0 rows matched active window, probe table min/max timestamps so user can jump to historical data in 1 click
         if (arrowRes.store.numRows === 0) {
@@ -337,6 +349,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
       } finally {
         setIsExecuting(false);
         setActiveQueryId(null);
+        setWireProgress(null);
       }
     },
     [activeLens?.id, queryText, queryMode, lookback, customWindow, governance],
@@ -346,10 +359,88 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   const lastAutoRunRef = useRef<string>('');
   useEffect(() => {
     if (!activeLens || !queryText.trim()) return;
+    if (queryLensId !== activeLens.id) return;
     if (lastAutoRunRef.current === autoRunKey) return;
     lastAutoRunRef.current = autoRunKey;
     executeQuery(queryText, queryMode, activeLens.id, lookback);
-  }, [autoRunKey, queryText, queryMode, activeLens, lookback, executeQuery]);
+  }, [autoRunKey, queryText, queryMode, queryLensId, activeLens, lookback, executeQuery]);
+
+  // Run Brush-to-Diff BubbleUp analysis across brushed [startISO, endISO] window
+  const handleBrushToDiff = useCallback(
+    async (startISO: string, endISO: string) => {
+      if (!activeLens) return;
+      brushAbortRef.current?.abort();
+      const ac = new AbortController();
+      brushAbortRef.current = ac;
+
+      setBrushWindow({ start: startISO, end: endISO });
+      setBrushDiffLoading(true);
+      setBrushDiffError(null);
+
+      try {
+        let res = await api.runBubbleUp(
+          {
+            dataset_id: activeLens.id,
+            anomaly_predicate: '',
+            spike_start: startISO,
+            spike_end: endISO,
+            start_time: customWindow?.start,
+            end_time: customWindow?.end,
+            lookback,
+          },
+          governance,
+          ac.signal,
+        );
+
+        // If time-window brush yielded 0 baseline or 0 dimensions, fallback to lens anomaly predicate
+        if (!res.dimensions || res.dimensions.length === 0) {
+          const fallbackPred = defaultAnomalyPredicateForLens(activeLens);
+          res = await api.runBubbleUp(
+            {
+              dataset_id: activeLens.id,
+              anomaly_predicate: fallbackPred,
+              start_time: customWindow?.start,
+              end_time: customWindow?.end,
+              lookback,
+            },
+            governance,
+            ac.signal,
+          );
+        }
+
+        setBrushDiffResult(res);
+      } catch (err: unknown) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        // Fallback to predicate diff if backend encountered empty spike slice
+        try {
+          const fallbackPred = defaultAnomalyPredicateForLens(activeLens);
+          const fallbackRes = await api.runBubbleUp(
+            {
+              dataset_id: activeLens.id,
+              anomaly_predicate: fallbackPred,
+              lookback,
+            },
+            governance,
+            ac.signal,
+          );
+          setBrushDiffResult(fallbackRes);
+        } catch (innerErr: unknown) {
+          if (innerErr instanceof Error && innerErr.name === 'AbortError') return;
+          setBrushDiffError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        setBrushDiffLoading(false);
+      }
+    },
+    [activeLens, customWindow, lookback, governance],
+  );
+
+  // Re-run active brush diff if governance persona changes while drawer is open
+  useEffect(() => {
+    if (brushWindow && activeLens) {
+      void handleBrushToDiff(brushWindow.start, brushWindow.end);
+    }
+  }, [governance.id]);
 
   // Fetch vectorized pattern signatures whenever user activates Patterns tab
   useEffect(() => {
@@ -377,29 +468,12 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
     return () => ac.abort();
   }, [surfaceView, activeLens?.id, queryText, queryMode, lookback, customWindow, governance]);
 
+  // Sorting-key ranked facets (`[PK #1]`, `[PK #2]`, `[LowCard]`)
   const facets: ColumnFacetSummary[] = useMemo(() => {
     if (!arrowStore || !activeLens) return [];
-    const candidates =
-      activeLens.suggestions?.map((s) => ({ field: s.field, badge: s.badge })) ||
-      arrowStore.columns.map((c) => ({ field: c.name, badge: 'COL' }));
-    return arrowStore.computeFacets(candidates);
+    const ranked = rankFacetCandidates(activeLens, arrowStore.columns);
+    return arrowStore.computeFacets(ranked);
   }, [arrowStore, activeLens]);
-
-  const columnMaxima = useMemo(() => {
-    const maxima = new Map<number, number>();
-    if (!arrowStore || arrowStore.numRows === 0) return maxima;
-    const sample = Math.min(arrowStore.numRows, 1000);
-    arrowStore.columns.forEach((col, cIdx) => {
-      if (!col.isNumeric) return;
-      let max = 0;
-      for (let r = 0; r < sample; r++) {
-        const v = Number(arrowStore.getValue(r, cIdx) || 0);
-        if (v > max) max = v;
-      }
-      if (max > 0) maxima.set(cIdx, max);
-    });
-    return maxima;
-  }, [arrowStore]);
 
   const handleApplyFacetFilter = (field: string, op: '==' | '!=', val: string) => {
     if (queryMode !== 'piped') {
@@ -409,6 +483,14 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
     const next = appendPipedFilter(queryText, field, op, val);
     setQueryText(next);
     executeQuery(next, 'piped');
+  };
+
+  const handleApplyBrushDimensionFilter = (dim: BubbleUpDimensionDiff) => {
+    const next = insertRawPipedWhere(queryText, dim.piped_filter, dim);
+    setQueryMode('piped');
+    setQueryText(next);
+    executeQuery(next, 'piped');
+    onToast(`Applied root-cause filter: ${dim.piped_filter || `${dim.field} == "${dim.top_divergent}"`}`);
   };
 
   // Lossless server-backed AST chip removal (handles `in (...)`, compound `and`, single/double quotes)
@@ -428,7 +510,13 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
     const facetMatch = facets.find((f) => f.field === pkCol);
     const sampleVal =
       facetMatch?.buckets[0]?.value ||
-      (pkCol === 'account_tier' ? 'principal' : pkCol === 'service' ? 'rail-gateway' : '');
+      (pkCol === 'tenant_id'
+        ? 'acme-corp'
+        : pkCol === 'account_tier'
+          ? 'principal'
+          : pkCol === 'service' || pkCol === 'service_name'
+            ? 'checkout-api'
+            : '');
     const next = appendPipedFilter(queryText, pkCol, '==', sampleVal);
     setQueryMode('piped');
     setQueryText(next);
@@ -450,6 +538,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
     }
     setQueryMode(targetMode);
     setQueryText(view.query_text);
+    setQueryLensId(targetLensId);
     setLookback(targetLookback);
     setCustomWindow(null);
     setSelectedRowIdx(null);
@@ -478,7 +567,6 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
 
   const handleDrillFromAggregation = (field: string, value: string) => {
     if (!activeLens) return;
-    // Strip `| summarize ...` stage to drill straight into underlying raw rows for that group!
     const baseLines = queryText
       .split('\n')
       .filter((l) => {
@@ -508,32 +596,23 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   };
 
   const totalRows = arrowStore?.numRows || 0;
-  const startRow = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - 8);
-  const visibleCount = Math.ceil(viewportHeight / ROW_HEIGHT) + 16;
-  const endRow = Math.min(totalRows, startRow + visibleCount);
-
-  const traceColIdx = useMemo(() => {
-    if (!arrowStore || !activeLens?.fields.trace_id) return -1;
-    return arrowStore.columns.findIndex((c) => c.name === activeLens.fields.trace_id);
-  }, [arrowStore, activeLens]);
-
-  const severityColIdx = useMemo(() => {
-    if (!arrowStore || !activeLens?.fields.severity) return -1;
-    return arrowStore.columns.findIndex((c) => c.name === activeLens.fields.severity);
-  }, [arrowStore, activeLens]);
 
   const selectedRowObj = useMemo(() => {
     if (selectedRowIdx === null || !arrowStore || selectedRowIdx >= arrowStore.numRows) return null;
     return arrowStore.getRowObject(selectedRowIdx);
   }, [selectedRowIdx, arrowStore]);
 
-  const colWidthClass = (col: ArrowColumnInfo): string => {
-    if (col.name === 'message' || col.name === 'Body' || col.name === 'query') return 'w-[420px]';
-    if (col.isJSON) return 'w-72';
-    if (col.isTimestamp) return 'w-48';
-    if (col.isNumeric) return 'w-32 text-right';
-    return 'w-40';
-  };
+  const inspectorTraceId = useMemo(() => {
+    if (!selectedRowObj) return null;
+    const mapped = activeLens?.fields.trace_id;
+    if (mapped && selectedRowObj[mapped]) return String(selectedRowObj[mapped]);
+    if (selectedRowObj.trace_id) return String(selectedRowObj.trace_id);
+    if (selectedRowObj.cart_trace_id) return String(selectedRowObj.cart_trace_id);
+    if (selectedRowObj.TraceId) return String(selectedRowObj.TraceId);
+    return null;
+  }, [selectedRowObj, activeLens]);
+
+  const topBrushDim = brushDiffResult?.dimensions?.[0] || null;
 
   return (
     <div className="flex flex-col h-full bg-[#0f0f12] overflow-hidden">
@@ -623,13 +702,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             <button
               type="button"
               onClick={() => {
-                const pred =
-                  activeLens.table === 'settlement_ledger'
-                    ? 'settlement_status == "rail_timeout"'
-                    : activeLens.kind === 'logs'
-                      ? 'level == "ERROR"'
-                      : 'duration_ms >= 800';
-                onPivotBubbleUp(activeLens.id, pred);
+                onPivotBubbleUp(activeLens.id, defaultAnomalyPredicateForLens(activeLens));
               }}
               className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#17171c] hover:bg-[#202027] border border-[#282830] text-[#d4d4dc] text-[11.5px] font-medium transition cursor-pointer"
             >
@@ -679,8 +752,8 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             <span className="micro-label mr-1">filters</span>
             {preflight?.chips && preflight.chips.length > 0 ? (
               preflight.chips.map((chip) => {
-                const sugg = activeLens?.suggestions?.find((s) => s.field === chip.field);
-                const isPK = sugg?.index_tier === 'pk_prefix' || sugg?.index_tier === 'sorting_key';
+                const badgeInfo = columnBadgeForMeta(chip.field, activeLens);
+                const isPK = badgeInfo.tier === 'pk';
                 return (
                   <span
                     key={chip.id}
@@ -689,7 +762,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                     <span
                       className="w-1.5 h-1.5 rounded-full shrink-0"
                       style={{ backgroundColor: isPK ? '#34d399' : '#71717a' }}
-                      title={isPK ? `Indexed (${sugg?.badge})` : 'Column / path filter'}
+                      title={isPK ? `Indexed (${badgeInfo.badge})` : 'Column / path filter'}
                     />
                     <span className="text-[#c8c8d0]">{chip.field}</span>
                     <span className="text-[#666672]">{chip.op}</span>
@@ -733,11 +806,14 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                   value={newFilterField}
                   onChange={setNewFilterField}
                   widthClass="w-56"
-                  options={(activeLens?.suggestions || []).map((s) => ({
-                    value: s.field,
-                    label: s.field,
-                    meta: s.badge,
-                  }))}
+                  options={(activeLens?.suggestions || []).map((s) => {
+                    const b = columnBadgeForMeta(s.field, activeLens, s.physical_type);
+                    return {
+                      value: s.field,
+                      label: s.field,
+                      meta: b.badge || s.badge,
+                    };
+                  })}
                 />
                 <SelectMenu
                   compact
@@ -851,6 +927,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             ) : (
               <button
                 type="button"
+                data-testid="explorer-run-btn"
                 onClick={() => executeQuery()}
                 className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-[#e5a93c] hover:bg-[#f0b84d] text-[#0a0a0c] text-xs font-semibold transition cursor-pointer"
               >
@@ -869,14 +946,15 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               value={queryText}
               onChange={setQueryText}
               onExecute={() => executeQuery()}
-              placeholder="settlement_ledger | where account_tier == 'principal' | limit 250"
+              placeholder="otel.traces | where service_name == 'checkout-api' | limit 250"
             />
 
             {activeLens?.suggestions && activeLens.suggestions.length > 0 && (
               <div className="px-3 py-1 bg-[#0d0d10] border-t border-[#18181e] flex items-center gap-2 overflow-x-auto">
                 <span className="micro-label shrink-0">keys</span>
                 {activeLens.suggestions.slice(0, 8).map((s) => {
-                  const isPK = s.index_tier === 'pk_prefix' || s.index_tier === 'sorting_key';
+                  const badgeInfo = columnBadgeForMeta(s.field, activeLens, s.physical_type);
+                  const isPK = badgeInfo.tier === 'pk';
                   return (
                     <button
                       key={s.field}
@@ -888,7 +966,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                       title={`${s.field} (${s.physical_type})`}
                     >
                       <span className={isPK ? 'text-[#34d399]' : 'text-[#585864]'}>
-                        {s.badge.toLowerCase()}
+                        {badgeInfo.badge || s.badge.toLowerCase()}
                       </span>
                       <span>{s.field}</span>
                     </button>
@@ -916,7 +994,10 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                   copy
                 </button>
               </div>
-              <pre className="text-[11px] font-mono text-[#c8c8d0] overflow-auto max-h-36 leading-relaxed">
+              <pre
+                data-testid="compiled-sql"
+                className="text-[11px] font-mono text-[#c8c8d0] overflow-auto max-h-36 leading-relaxed"
+              >
                 {preflight?.compiled_sql || '-- compiling...'}
               </pre>
             </div>
@@ -942,19 +1023,161 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
         (queryMode === 'piped' || histogramRows.length > 0) && (
           <HistogramChart
             rows={histogramRows}
-            onBrushRange={(startISO, endISO) => {
-              setCustomWindow({ start: startISO, end: endISO });
-            }}
+            onBrushRange={handleBrushToDiff}
+            onQuickSpikeDiff={handleBrushToDiff}
           />
         )
+      )}
+
+      {/* 3b. Inline Brush-to-Diff Spike Drawer (BubbleUp Time-Window Root-Cause Diagnosis) */}
+      {brushWindow && (
+        <div
+          data-testid="brush-diff-drawer"
+          className="border-b border-[#2c2519] bg-[#12110e] px-3 py-2 shrink-0 space-y-2"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <span className="inline-flex items-center gap-1.5 text-[#e5a93c] font-semibold">
+                <GitCompare className="w-3.5 h-3.5" />
+                spike diff
+              </span>
+              <span className="px-1.5 py-0.5 rounded bg-[#1b1812] border border-[#3a2f1c] text-[#d8c49e]">
+                {brushWindow.start.slice(11, 19)}Z → {brushWindow.end.slice(11, 19)}Z
+              </span>
+              {brushDiffLoading ? (
+                <span className="text-[#8a8a96]">computing ClickHouse cohort divergence...</span>
+              ) : brushDiffResult ? (
+                <span className="text-[#a0a0ab]">
+                  spike <strong className="text-white">{brushDiffResult.anomaly_rows.toLocaleString()}</strong> vs
+                  baseline <strong className="text-[#c8c8d0]">{brushDiffResult.baseline_rows.toLocaleString()}</strong>{' '}
+                  · <span className="text-[#666672]">{brushDiffResult.elapsed_ms}ms</span>
+                </span>
+              ) : null}
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {topBrushDim && !brushDiffLoading && (
+                <button
+                  type="button"
+                  data-testid="brush-diff-apply-filter"
+                  onClick={() => handleApplyBrushDimensionFilter(topBrushDim)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#e5a93c] hover:bg-[#f0b84d] text-[#0a0a0c] font-sans font-semibold text-[11px] transition cursor-pointer"
+                >
+                  <span>
+                    Filter {topBrushDim.field} = &quot;{topBrushDim.top_divergent}&quot;
+                  </span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                data-testid="brush-diff-zoom-window"
+                onClick={() => {
+                  setCustomWindow({ start: brushWindow.start, end: brushWindow.end });
+                  setBrushWindow(null);
+                  setBrushDiffResult(null);
+                }}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#18181f] hover:bg-[#22222c] border border-[#2c2c38] text-[#d4d4dc] text-[11px] transition cursor-pointer"
+              >
+                <ZoomIn className="w-3 h-3 text-[#a0a0ab]" />
+                Zoom to Window
+              </button>
+
+              <button
+                type="button"
+                data-testid="brush-diff-close"
+                onClick={() => {
+                  brushAbortRef.current?.abort();
+                  setBrushWindow(null);
+                  setBrushDiffResult(null);
+                  setBrushDiffError(null);
+                }}
+                className="p-1 text-[#787884] hover:text-white cursor-pointer"
+                title="Close spike diff drawer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {brushDiffError && (
+            <div className="text-[11px] font-mono text-[#ef6461]">{brushDiffError}</div>
+          )}
+
+          {!brushDiffLoading && brushDiffResult && brushDiffResult.dimensions.length > 0 && (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2">
+              {brushDiffResult.dimensions.slice(0, 4).map((dim) => {
+                const topVal =
+                  dim.values.find((v) => v.value === dim.top_divergent) || dim.values[0];
+                return (
+                  <div
+                    key={dim.field}
+                    className="rounded bg-[#15151a] border border-[#262630] px-2.5 py-2 flex flex-col justify-between gap-1.5 font-mono text-[11px]"
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="text-[#ededf0] font-semibold truncate">{dim.field}</span>
+                        <span className="text-[#e5a93c] shrink-0">
+                          +{dim.max_abs_delta}%
+                          {topVal && topVal.lift_ratio > 1.1
+                            ? ` (${topVal.lift_ratio.toFixed(1)}×)`
+                            : ''}
+                        </span>
+                      </div>
+                      <div
+                        className="text-[#c8c8d0] truncate mt-0.5"
+                        title={`${dim.field} = "${dim.top_divergent}"`}
+                      >
+                        {dim.field} = &quot;{dim.top_divergent}&quot;
+                      </div>
+
+                      {topVal && (
+                        <div className="mt-1.5 space-y-0.5">
+                          <div className="flex items-center justify-between text-[10px] text-[#8a8a96]">
+                            <span>spike {topVal.anomaly_pct}%</span>
+                            <span>base {topVal.baseline_pct}%</span>
+                          </div>
+                          <div className="h-1.5 bg-[#0d0d10] rounded-[1px] overflow-hidden">
+                            <div
+                              className="h-full bg-[#e5a93c]"
+                              style={{ width: `${Math.min(100, Math.max(2, topVal.anomaly_pct))}%` }}
+                            />
+                          </div>
+                          <div className="h-1 bg-[#0d0d10] rounded-[1px] overflow-hidden">
+                            <div
+                              className="h-full bg-[#4a5568]"
+                              style={{ width: `${Math.min(100, Math.max(1, topVal.baseline_pct))}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      data-testid={`brush-diff-filter-${dim.field}`}
+                      onClick={() => handleApplyBrushDimensionFilter(dim)}
+                      className="w-full mt-1 px-2 py-0.5 rounded bg-[#1d1d25] hover:bg-[#e5a93c] hover:text-[#0a0a0c] border border-[#2c2c38] text-[10.5px] text-[#d4d4dc] text-left truncate transition cursor-pointer"
+                    >
+                      + where {dim.piped_filter || `${dim.field} == "${dim.top_divergent}"`}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
       )}
 
       {/* 4. Flush 3-Pane Columnar Data Surface */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {showFacets && facets.length > 0 && (
-          <aside className="hidden md:flex w-56 shrink-0 flex-col border-r border-[#202026] bg-[#0d0d10] overflow-hidden">
+          <aside
+            data-testid="facets-rail"
+            className="hidden md:flex w-60 shrink-0 flex-col border-r border-[#202026] bg-[#0d0d10] overflow-hidden"
+          >
             <div className="h-8 px-3 border-b border-[#1c1c22] flex items-center justify-between">
-              <span className="micro-label">distributions</span>
+              <span className="micro-label">distributions (pk-ranked)</span>
               <button
                 type="button"
                 onClick={() => setShowFacets(false)}
@@ -964,59 +1187,101 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               </button>
             </div>
             <div className="flex-1 overflow-y-auto p-2.5 space-y-3.5">
-              {facets.map((facet) => (
-                <div key={facet.field} className="space-y-1">
-                  <div className="flex items-center justify-between text-[11px] font-mono">
-                    <span className="text-[#d4d4dc] font-medium truncate">{facet.field}</span>
-                    <span className="text-[9.5px] text-[#666672] lowercase">{facet.badge}</span>
-                  </div>
-                  <div className="space-y-0.5">
-                    {facet.buckets.map((b) => (
-                      <div
-                        key={b.value}
-                        className="group relative rounded-sm px-1.5 py-0.5 text-[11px] font-mono hover:bg-[#19191f] overflow-hidden"
+              {facets.map((facet) => {
+                const badgeInfo = columnBadgeForMeta(facet.field, activeLens);
+                const displayBadge = badgeInfo.badge || facet.badge;
+                const pillTone =
+                  badgeInfo.tier === 'pk'
+                    ? 'text-[#34d399] bg-[#11221c] border-[#1f4234]'
+                    : badgeInfo.tier === 'lowcard'
+                      ? 'text-[#93c5fd] bg-[#131b29] border-[#22324d]'
+                      : badgeInfo.tier === 'partition'
+                        ? 'text-[#c4b5fd] bg-[#1b1729] border-[#352c52]'
+                        : 'text-[#787884] bg-[#16161c] border-[#262630]';
+
+                return (
+                  <div
+                    key={facet.field}
+                    data-testid={`facet-group-${facet.field}`}
+                    className="space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-1.5 text-[11px] font-mono">
+                      <span className="text-[#d4d4dc] font-medium truncate">{facet.field}</span>
+                      <span
+                        data-testid={`facet-pill-${facet.field}`}
+                        className={`px-1 py-[0.5px] rounded-[2px] border text-[9.5px] shrink-0 ${pillTone}`}
                       >
+                        {displayBadge}
+                      </span>
+                    </div>
+                    <div className="space-y-0.5">
+                      {facet.buckets.map((b, bIdx) => (
                         <div
-                          className="absolute inset-y-0 left-0 bg-[#1c1c24] pointer-events-none"
-                          style={{ width: `${Math.min(b.pct, 100)}%` }}
-                        />
-                        <div className="relative flex items-center justify-between gap-1">
-                          <span className="text-[#b8b8c2] group-hover:text-white truncate" title={b.value}>
-                            {b.value}
-                          </span>
-                          <span className="text-[#666672] group-hover:hidden">{b.pct}%</span>
-                          <div className="hidden group-hover:inline-flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => handleApplyFacetFilter(facet.field, '==', b.value)}
-                              className="px-1 rounded bg-[#272730] text-[#ededf0] hover:bg-[#e5a93c] hover:text-black cursor-pointer"
-                              title="Include"
+                          key={b.value}
+                          data-testid={`facet-bucket-${facet.field}-${bIdx}`}
+                          role="button"
+                          tabIndex={0}
+                          title={`Filter ${facet.field} == ${b.value}`}
+                          onClick={() => handleApplyFacetFilter(facet.field, '==', b.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              handleApplyFacetFilter(facet.field, '==', b.value);
+                            }
+                          }}
+                          className="group relative rounded-sm px-1.5 py-0.5 text-[11px] font-mono hover:bg-[#19191f] overflow-hidden cursor-pointer"
+                        >
+                          <div
+                            className="absolute inset-y-0 left-0 bg-[#1c1c24] pointer-events-none"
+                            style={{ width: `${Math.min(b.pct, 100)}%` }}
+                          />
+                          <div className="relative flex items-center justify-between gap-1">
+                            <span
+                              className="text-[#b8b8c2] group-hover:text-white truncate"
+                              title={b.value}
                             >
-                              +
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleApplyFacetFilter(facet.field, '!=', b.value)}
-                              className="px-1 rounded bg-[#272730] text-[#a0a0ab] hover:bg-[#ef6461] hover:text-black cursor-pointer"
-                              title="Exclude"
-                            >
-                              −
-                            </button>
+                              {b.value}
+                            </span>
+                            <span className="text-[#666672] group-hover:hidden">{b.pct}%</span>
+                            <div className="hidden group-hover:inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleApplyFacetFilter(facet.field, '==', b.value);
+                                }}
+                                className="px-1 rounded bg-[#272730] text-[#ededf0] hover:bg-[#e5a93c] hover:text-black cursor-pointer"
+                                title="Include"
+                              >
+                                +
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleApplyFacetFilter(facet.field, '!=', b.value);
+                                }}
+                                className="px-1 rounded bg-[#272730] text-[#a0a0ab] hover:bg-[#ef6461] hover:text-black cursor-pointer"
+                                title="Exclude"
+                              >
+                                −
+                              </button>
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    ))}
+                      ))}
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </aside>
         )}
 
-        {/* Center: Virtualized Arrow Columnar Grid OR Vectorized Pattern Signatures */}
+        {/* Center: Virtualized High-DPI HTML5 Canvas Wide-Event Grid OR Vectorized Pattern Signatures */}
         <div className="flex-1 flex flex-col min-w-0 bg-[#0f0f12] overflow-hidden">
           <div className="h-8 px-3 border-b border-[#1c1c22] bg-[#111115] flex items-center justify-between text-[11px] font-mono text-[#787884]">
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-3 min-w-0">
               {!showFacets && facets.length > 0 && (
                 <button
                   type="button"
@@ -1059,29 +1324,36 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                   {patternsResult.elapsed_ms}ms
                 </span>
               ) : (
-                <>
+                <div className="flex items-center gap-2.5 truncate">
                   <span>
-                    <strong className="text-[#ededf0] font-medium">{totalRows.toLocaleString()}</strong> rows
+                    <strong className="text-[#ededf0] font-medium">
+                      {totalRows.toLocaleString()}
+                    </strong>{' '}
+                    rows
                   </span>
                   <span>·</span>
-                  <span>arrow {formatBytes(arrowBytes)}</span>
-                  {execElapsedMs > 0 && (
+                  <span data-testid="arrow-wire-metrics" className="text-[#a0a0ab]">
+                    {isExecuting && wireProgress
+                      ? `Arrow IPC • ${formatBytes(wireProgress.wireBytes)} (${wireProgress.chunks} chunks)...`
+                      : `Arrow IPC • ${formatBytes(arrowBytes)} • ${wireMetrics?.decodeMs ?? 0.1}ms`}
+                  </span>
+                  {execElapsedMs > 0 && !isExecuting && (
                     <>
                       <span>·</span>
-                      <span className="text-[#a0a0ab]">{execElapsedMs}ms</span>
+                      <span className="text-[#666672]">{execElapsedMs}ms query</span>
                     </>
                   )}
-                </>
+                </div>
               )}
               {liveProgress && liveProgress.rows_read > 0 && surfaceView === 'rows' && (
-                <span className="hidden lg:inline text-[#666672]">
+                <span className="hidden xl:inline text-[#666672] shrink-0">
                   (scanned {liveProgress.rows_read.toLocaleString()} rows)
                 </span>
               )}
             </div>
 
             {totalRows > 0 && (
-              <div className="flex items-center gap-2 text-[10.5px]">
+              <div className="flex items-center gap-2 text-[10.5px] shrink-0">
                 <span className="text-[#52525e] hidden sm:inline">export</span>
                 <button
                   type="button"
@@ -1130,7 +1402,9 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             </div>
           ) : !arrowStore || arrowStore.columns.length === 0 || arrowStore.numRows === 0 ? (
             <div className="flex-1 flex flex-col items-center justify-center gap-2 text-xs font-mono text-[#666672]">
-              <span>{isExecuting ? 'streaming arrow batches...' : 'no records in active time window'}</span>
+              <span>
+                {isExecuting ? 'streaming arrow batches...' : 'no records in active time window'}
+              </span>
               {!isExecuting && emptyBounds?.max_time && (
                 <button
                   type="button"
@@ -1148,151 +1422,22 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               )}
             </div>
           ) : (
-            <div
-              ref={gridViewportRef}
-              onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
-              className="flex-1 overflow-auto relative"
-            >
-              <div className="sticky top-0 z-10 flex bg-[#131317] border-b border-[#22222a] text-[11px] font-mono text-[#a0a0ab] min-w-max">
-                {traceColIdx !== -1 && (
-                  <div className="w-14 shrink-0 px-2 py-1.5 border-r border-[#1e1e24] text-[#666672]">
-                    trace
-                  </div>
-                )}
-                {arrowStore.columns.map((col) => (
-                  <div
-                    key={col.name}
-                    className={`${colWidthClass(col)} shrink-0 px-2.5 py-1.5 border-r border-[#1e1e24] truncate`}
-                    title={`${col.name} (${col.chType})`}
-                  >
-                    <span className="text-[#d4d4dc] font-medium">{col.name}</span>
-                    <span className="ml-1.5 text-[9.5px] text-[#585864]">{shortTypeTag(col.chType)}</span>
-                  </div>
-                ))}
-              </div>
-
-              <div style={{ height: totalRows * ROW_HEIGHT, position: 'relative' }} className="min-w-max">
-                {Array.from({ length: Math.max(0, endRow - startRow) }, (_, offset) => {
-                  const rIdx = startRow + offset;
-                  const isSelected = selectedRowIdx === rIdx;
-                  const sevVal =
-                    severityColIdx !== -1 ? String(arrowStore.getValue(rIdx, severityColIdx) || '') : '';
-                  const isFault =
-                    sevVal === 'rail_timeout' ||
-                    sevVal === 'declined' ||
-                    sevVal === 'ERROR' ||
-                    sevVal === 'STATUS_CODE_ERROR';
-                  const isWarn = sevVal === 'WARN' || sevVal === 'quorum_reject' || sevVal === 'timeout';
-                  const traceVal =
-                    traceColIdx !== -1 ? String(arrowStore.getValue(rIdx, traceColIdx) || '') : '';
-
-                  return (
-                    <div
-                      key={rIdx}
-                      onClick={() => setSelectedRowIdx(rIdx)}
-                      style={{
-                        position: 'absolute',
-                        top: rIdx * ROW_HEIGHT,
-                        height: ROW_HEIGHT,
-                        left: 0,
-                        right: 0,
-                      }}
-                      className={`flex items-center border-b border-[#18181d] text-[12px] font-mono cursor-pointer transition-colors ${
-                        isSelected ? 'bg-[#1f1d18] text-white' : 'hover:bg-[#16161b] text-[#d0d0d8]'
-                      }`}
-                    >
-                      {traceColIdx !== -1 && (
-                        <div className="w-14 shrink-0 px-2 border-r border-[#18181d] flex justify-center">
-                          {traceVal ? (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onPivotTrace(traceVal);
-                              }}
-                              className="p-0.5 rounded text-[#8a8a96] hover:text-[#e5a93c] hover:bg-[#22222a] cursor-pointer"
-                              title={`Inspect trace ${traceVal}`}
-                            >
-                              <ArrowUpRight className="w-3.5 h-3.5" />
-                            </button>
-                          ) : (
-                            <span className="text-[#3a3a44]">·</span>
-                          )}
-                        </div>
-                      )}
-
-                      {arrowStore.columns.map((col, cIdx) => {
-                        const rawVal = arrowStore.getValue(rIdx, cIdx);
-                        let formatted = arrowStore.formatCell(rIdx, cIdx);
-                        if (col.isJSON && typeof rawVal === 'string') {
-                          formatted = formatStructuredCellPreview(rawVal);
-                        }
-
-                        const isSev = cIdx === severityColIdx;
-                        const maxNum = columnMaxima.get(cIdx) || 0;
-                        const pctBar =
-                          col.isNumeric && maxNum > 0 && typeof rawVal === 'number'
-                            ? Math.min(100, Math.max(0, (rawVal / maxNum) * 100))
-                            : 0;
-
-                        return (
-                          <div
-                            key={col.name}
-                            className={`relative ${colWidthClass(col)} shrink-0 px-2.5 truncate border-r border-[#18181d] ${
-                              col.isJSON || col.isTimestamp ? 'text-[#8a8a96]' : ''
-                            }`}
-                          >
-                            {pctBar > 1 && (
-                              <div
-                                className="absolute inset-y-1 right-0 pointer-events-none opacity-20"
-                                style={{
-                                  width: `${pctBar}%`,
-                                  backgroundColor:
-                                    col.name.includes('latency') && Number(rawVal) >= 800
-                                      ? '#ef6461'
-                                      : '#e5a93c',
-                                }}
-                              />
-                            )}
-                            <span className="relative inline-flex items-center gap-1.5">
-                              {isSev && (
-                                <span
-                                  className="w-1.5 h-1.5 rounded-full shrink-0"
-                                  style={{
-                                    backgroundColor: isFault
-                                      ? '#ef6461'
-                                      : isWarn
-                                        ? '#e5a93c'
-                                        : '#34d399',
-                                  }}
-                                />
-                              )}
-                              <span
-                                className={
-                                  isSev && isFault
-                                    ? 'text-[#f28b82]'
-                                    : isSev && isWarn
-                                      ? 'text-[#e5a93c]'
-                                      : ''
-                                }
-                              >
-                                {formatted}
-                              </span>
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
+            <CanvasEventGrid
+              store={arrowStore}
+              lens={activeLens}
+              selectedRowIdx={selectedRowIdx}
+              onSelectRow={setSelectedRowIdx}
+              onPivotTrace={onPivotTrace}
+            />
           )}
         </div>
 
         {/* Right: Flush Record & JSON Path Inspector (↑/↓ keyboard navigable) */}
         {selectedRowObj && (
-          <aside className="w-84 xl:w-96 shrink-0 flex flex-col border-l border-[#202026] bg-[#0d0d10] overflow-hidden">
+          <aside
+            data-testid="row-inspector-drawer"
+            className="w-84 xl:w-96 shrink-0 flex flex-col border-l border-[#202026] bg-[#0d0d10] overflow-hidden"
+          >
             <div className="h-8 px-3 border-b border-[#1c1c22] flex items-center justify-between">
               <span className="micro-label">
                 record #{selectedRowIdx} <span className="text-[#52525e] ml-1">(↑↓)</span>
@@ -1319,17 +1464,15 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
               </div>
             </div>
 
-            {activeLens?.fields.trace_id && Boolean(selectedRowObj[activeLens.fields.trace_id]) && (
+            {inspectorTraceId && (
               <div className="px-3 py-2 border-b border-[#1c1c22] bg-[#131318] flex items-center justify-between">
                 <span className="text-[11px] font-mono text-[#a0a0ab] truncate mr-2">
-                  trace {String(selectedRowObj[activeLens.fields.trace_id]).slice(0, 14)}…
+                  trace {inspectorTraceId.slice(0, 16)}…
                 </span>
                 <button
                   type="button"
-                  onClick={() => {
-                    const tidCol = activeLens.fields.trace_id;
-                    if (tidCol) onPivotTrace(String(selectedRowObj[tidCol]));
-                  }}
+                  data-testid="inspector-pivot-trace-btn"
+                  onClick={() => onPivotTrace(inspectorTraceId)}
                   className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#1e1e26] hover:bg-[#e5a93c] hover:text-black text-[#ededf0] border border-[#2e2e38] text-[11px] font-medium transition cursor-pointer shrink-0"
                 >
                   Trace waterfall
@@ -1373,6 +1516,9 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                   );
                 }
 
+                const strVal = String(val ?? '—');
+                const isRedacted = strVal.includes('[REDACTED');
+
                 return (
                   <div
                     key={key}
@@ -1380,7 +1526,13 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                   >
                     <span className="text-[#787884] shrink-0">{key}</span>
                     <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="text-[#ededf0] break-all text-right">{String(val ?? '—')}</span>
+                      <span
+                        className={`break-all text-right ${
+                          isRedacted ? 'text-[#c4b5fd] px-1 rounded bg-[#1c1829]' : 'text-[#ededf0]'
+                        }`}
+                      >
+                        {strVal}
+                      </span>
                       {val !== null && val !== undefined && val !== '' && (
                         <button
                           type="button"

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -29,10 +30,12 @@ type ToolDescriptor struct {
 }
 
 // Service powers Granule's deterministic, cost-bounded Model Context Protocol (MCP) tools.
+// Every tool call routes through GuardrailEngine and the registered ASTPolicyMutator (RBAC + Quotas).
 type Service struct {
 	store     controlstore.ControlStore
 	catalog   *catalog.Service
 	guardrail *guardrail.Engine
+	policy    plugin.ASTPolicyMutator
 	getConn   func(ctx context.Context, connID string) (storage.EngineConn, *storage.ConnectionConfig, error)
 }
 
@@ -40,12 +43,17 @@ func NewService(
 	store controlstore.ControlStore,
 	cat *catalog.Service,
 	gr *guardrail.Engine,
+	policy plugin.ASTPolicyMutator,
 	getConn func(ctx context.Context, connID string) (storage.EngineConn, *storage.ConnectionConfig, error),
 ) *Service {
+	if policy == nil {
+		policy = plugin.NoopPolicyMutator{}
+	}
 	return &Service{
 		store:     store,
 		catalog:   cat,
 		guardrail: gr,
+		policy:    policy,
 		getConn:   getConn,
 	}
 }
@@ -58,29 +66,43 @@ func (s *Service) Descriptors() []ToolDescriptor {
 			SampleArgs:  map[string]any{},
 		},
 		{
-			Name:        "preflight_query",
-			Description: "Compile a Granule piped query and run EXPLAIN indexes = 1 to inspect granule pruning, primary-key hit status, and estimated bytes before execution.",
+			Name:        "inspect_table_keys",
+			Description: "Inspect physical MergeTree sorting keys, partition keys, mark counts, and ranked [PK #1]/[LowCard]/[JSON] columns for a dataset.",
 			SampleArgs: map[string]any{
-				"dataset_id":     "default-meridian-settlement-ledger",
-				"piped_query":    `settlement_ledger | where account_tier == "principal" and settlement_status == "rail_timeout" | limit 25`,
+				"dataset_id": "default-commerce-orders-wide",
+			},
+		},
+		{
+			Name:        "preflight_query",
+			Description: "Compile a Granule piped or SQL query and run EXPLAIN indexes = 1 to inspect granule pruning, primary-key hit status, RBAC rules, and estimated bytes before execution.",
+			SampleArgs: map[string]any{
+				"dataset_id":     "default-otel-traces",
+				"piped_query":    `otel.traces | where service_name == "payment" and status_code == "ERROR" | limit 25`,
 				"lookback_hours": 6,
 			},
 		},
 		{
 			Name:        "execute_piped_query",
-			Description: "Execute a cost-guarded Granule piped query against ClickHouse with automatic PREWHERE promotion, primary-key time bounds, and byte-budget caps.",
+			Description: "Execute a cost-guarded Granule piped or SQL query against ClickHouse with automatic PREWHERE promotion, AST RBAC/PII masking, and mark/byte circuit breakers.",
 			SampleArgs: map[string]any{
-				"dataset_id":     "default-meridian-settlement-ledger",
-				"piped_query":    `settlement_ledger | where account_tier == "principal" | summarize txns = count(), p99_ms = p99(latency_ms), volume_usd = sum(amount_usd) by clearing_rail, settlement_status | sort by volume_usd desc`,
+				"dataset_id":     "default-otel-traces",
+				"piped_query":    `otel.traces | where service_name == "payment" | summarize spans = count(), p99_ms = p99(duration_ms) by payment_gateway, status_code | sort by spans desc`,
 				"lookback_hours": 6,
 			},
 		},
 		{
-			Name:        "analyze_anomaly_diff",
-			Description: "Run vectorized in-database BubbleUp differential root-cause correlation comparing an anomaly slice (e.g. settlement_status == \"rail_timeout\") against baseline.",
+			Name:        "correlate_trace_and_business",
+			Description: "Correlate a trace_id / cart_trace_id across OTel service spans, logs, GenAI agent runs (tokens/cost), and brownfield commerce orders (revenue) under active RBAC & PII masking.",
 			SampleArgs: map[string]any{
-				"dataset_id":        "default-meridian-settlement-ledger",
-				"anomaly_predicate": `settlement_status == "rail_timeout"`,
+				"trace_id": "replace_with_trace_id",
+			},
+		},
+		{
+			Name:        "analyze_anomaly_diff",
+			Description: "Run vectorized in-database BubbleUp differential root-cause correlation comparing a spike window or anomaly predicate against baseline.",
+			SampleArgs: map[string]any{
+				"dataset_id":        "default-otel-traces",
+				"anomaly_predicate": `status_code == "ERROR"`,
 				"lookback_hours":    6,
 			},
 		},
@@ -88,8 +110,8 @@ func (s *Service) Descriptors() []ToolDescriptor {
 			Name:        "cluster_log_patterns",
 			Description: "Cluster log messages or SQL queries into structural templates with 12-bucket trend sparklines inside ClickHouse SIMD execution.",
 			SampleArgs: map[string]any{
-				"dataset_id":     "default-meridian-runtime-logs",
-				"piped_query":    `runtime_logs | where level in ("ERROR", "WARN")`,
+				"dataset_id":     "default-otel-logs",
+				"piped_query":    `otel.logs | where severity_text == "ERROR"`,
 				"lookback_hours": 6,
 			},
 		},
@@ -102,12 +124,46 @@ func (s *Service) Descriptors() []ToolDescriptor {
 		},
 		{
 			Name:        "inspect_finops_health",
-			Description: "Inspect ClickHouse MergeTree active parts, compression ratios, expensive queries from system.query_log, and Materialized View / Projection DDL recommendations.",
-			SampleArgs: map[string]any{
-				"database": "meridian",
-			},
+			Description: "Inspect ClickHouse MergeTree active parts, compression ratios, expensive off-key queries from system.query_log, and Materialized View / Projection DDL recommendations.",
+			SampleArgs:  map[string]any{},
 		},
 	}
+}
+
+type ListDatasetsArgs struct {
+	ConnectionID string `json:"connection_id,omitempty"`
+}
+
+type InspectTableKeysArgs struct {
+	DatasetID string `json:"dataset_id,omitempty"`
+	Database  string `json:"database,omitempty"`
+	Table     string `json:"table,omitempty"`
+}
+
+type PreflightArgs struct {
+	DatasetID     string `json:"dataset_id"`
+	PipedQuery    string `json:"piped_query"`
+	Mode          string `json:"mode,omitempty"` // "piped" (default) or "sql"
+	LookbackHours int    `json:"lookback_hours,omitempty"`
+}
+
+type ExecuteArgs struct {
+	DatasetID     string `json:"dataset_id"`
+	PipedQuery    string `json:"piped_query"`
+	Mode          string `json:"mode,omitempty"` // "piped" (default) or "sql"
+	LookbackHours int    `json:"lookback_hours,omitempty"`
+}
+
+type CorrelateTraceArgs struct {
+	TraceID string `json:"trace_id"`
+}
+
+type AnomalyDiffArgs struct {
+	DatasetID        string `json:"dataset_id"`
+	AnomalyPredicate string `json:"anomaly_predicate,omitempty"`
+	SpikeStart       string `json:"spike_start,omitempty"`
+	SpikeEnd         string `json:"spike_end,omitempty"`
+	LookbackHours    int    `json:"lookback_hours,omitempty"`
 }
 
 type PatternClusterArgs struct {
@@ -122,34 +178,12 @@ type TopologyArgs struct {
 	LookbackHours int    `json:"lookback_hours,omitempty"`
 }
 
-type ListDatasetsArgs struct {
-	ConnectionID string `json:"connection_id,omitempty"`
-}
-
-type PreflightArgs struct {
-	DatasetID     string `json:"dataset_id"`
-	PipedQuery    string `json:"piped_query"`
-	LookbackHours int    `json:"lookback_hours,omitempty"`
-}
-
-type ExecuteArgs struct {
-	DatasetID     string `json:"dataset_id"`
-	PipedQuery    string `json:"piped_query"`
-	LookbackHours int    `json:"lookback_hours,omitempty"`
-}
-
-type AnomalyDiffArgs struct {
-	DatasetID        string `json:"dataset_id"`
-	AnomalyPredicate string `json:"anomaly_predicate"`
-	LookbackHours    int    `json:"lookback_hours,omitempty"`
-}
-
 type FinOpsArgs struct {
 	ConnectionID string `json:"connection_id,omitempty"`
 	Database     string `json:"database,omitempty"`
 }
 
-// CallToolDirect executes any registered MCP tool directly via JSON arguments (used by both MCP SDK handlers and UI sandbox).
+// CallToolDirect executes any registered MCP tool directly via JSON arguments, enforcing GuardrailEngine & RBAC/Quota policies.
 func (s *Service) CallToolDirect(ctx context.Context, principal plugin.Principal, name string, rawArgs json.RawMessage) (any, error) {
 	switch name {
 	case "list_datasets":
@@ -162,19 +196,22 @@ func (s *Service) CallToolDirect(ctx context.Context, principal plugin.Principal
 			return nil, err
 		}
 		type datasetSummary struct {
-			ID            string   `json:"id"`
-			Name          string   `json:"name"`
-			Kind          string   `json:"kind"`
-			Database      string   `json:"database"`
-			Table         string   `json:"table"`
-			SortingKey    string   `json:"sorting_key,omitempty"`
-			TimestampCol  string   `json:"timestamp_col,omitempty"`
-			TraceIDCol    string   `json:"trace_id_col,omitempty"`
-			Capabilities  []string `json:"capabilities"`
-			DefaultQuery  string   `json:"default_query,omitempty"`
+			ID           string   `json:"id"`
+			Name         string   `json:"name"`
+			Kind         string   `json:"kind"`
+			Database     string   `json:"database"`
+			Table        string   `json:"table"`
+			SortingKey   string   `json:"sorting_key,omitempty"`
+			TimestampCol string   `json:"timestamp_col,omitempty"`
+			TraceIDCol   string   `json:"trace_id_col,omitempty"`
+			Capabilities []string `json:"capabilities"`
+			DefaultQuery string   `json:"default_query,omitempty"`
 		}
-		var out []datasetSummary
+		out := make([]datasetSummary, 0, len(lenses))
 		for _, l := range lenses {
+			if l.Database == "system" && principal.TenantID != "" && principal.TenantID != "default" {
+				continue
+			}
 			sk := ""
 			if conn, _, err := s.getConn(ctx, l.ConnectionID); err == nil {
 				if phys, err := s.catalog.GetTable(ctx, l.ConnectionID, conn, l.Database, l.Table); err == nil {
@@ -196,12 +233,55 @@ func (s *Service) CallToolDirect(ctx context.Context, principal plugin.Principal
 		}
 		return map[string]any{"datasets": out}, nil
 
+	case "inspect_table_keys":
+		var args InspectTableKeysArgs
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return nil, err
+		}
+		var lens *semantic.DatasetLens
+		dbName := args.Database
+		tblName := args.Table
+		connID := ""
+		if args.DatasetID != "" {
+			l, err := s.store.GetLens(ctx, args.DatasetID)
+			if err != nil {
+				return nil, err
+			}
+			lens = l
+			dbName = l.Database
+			tblName = l.Table
+			connID = l.ConnectionID
+		}
+		if dbName == "system" && principal.TenantID != "" && principal.TenantID != "default" {
+			return nil, fmt.Errorf("RBAC policy blocks tenant access to system.%s", tblName)
+		}
+		conn, _, err := s.getConn(ctx, connID)
+		if err != nil {
+			return nil, err
+		}
+		phys, err := s.catalog.GetTable(ctx, connID, conn, dbName, tblName)
+		if err != nil {
+			return nil, err
+		}
+		ranked := catalog.RankFields(phys, lens)
+		return map[string]any{
+			"database":     phys.Database,
+			"table":        phys.Name,
+			"engine":       phys.Engine,
+			"sorting_key":  phys.SortingKey,
+			"primary_key":  phys.PrimaryKey,
+			"partition_by": phys.PartitionKey,
+			"total_rows":   phys.TotalRows,
+			"total_marks":  phys.TotalMarks,
+			"ranked_cols":  ranked,
+		}, nil
+
 	case "preflight_query":
 		var args PreflightArgs
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return nil, err
 		}
-		_, report, err := s.prepareGuardedQuery(ctx, principal, args.DatasetID, args.PipedQuery, args.LookbackHours)
+		_, report, _, err := s.prepareGuardedQueryWithConn(ctx, principal, args.DatasetID, args.PipedQuery, args.Mode, args.LookbackHours)
 		if err != nil {
 			return nil, err
 		}
@@ -212,7 +292,7 @@ func (s *Service) CallToolDirect(ctx context.Context, principal plugin.Principal
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return nil, err
 		}
-		execReq, report, conn, err := s.prepareGuardedQueryWithConn(ctx, principal, args.DatasetID, args.PipedQuery, args.LookbackHours)
+		execReq, report, conn, err := s.prepareGuardedQueryWithConn(ctx, principal, args.DatasetID, args.PipedQuery, args.Mode, args.LookbackHours)
 		if err != nil {
 			return nil, err
 		}
@@ -220,10 +300,9 @@ func (s *Service) CallToolDirect(ctx context.Context, principal plugin.Principal
 			return map[string]any{
 				"blocked":   true,
 				"preflight": report,
-				"error":     "Query blocked by Granule byte-budget guardrail",
+				"error":     "Query blocked by Granule guardrail / quota policy",
 			}, nil
 		}
-		// Cap MCP rows returned to keep LLM context compact
 		rows, cols, err := conn.QueryJSONRows(ctx, *execReq)
 		if err != nil {
 			return nil, err
@@ -236,6 +315,69 @@ func (s *Service) CallToolDirect(ctx context.Context, principal plugin.Principal
 			"columns":   cols,
 			"row_count": len(rows),
 			"rows":      rows,
+		}, nil
+
+	case "correlate_trace_and_business":
+		var args CorrelateTraceArgs
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return nil, err
+		}
+		cleanTraceID := strings.ReplaceAll(strings.TrimSpace(args.TraceID), "'", "")
+		if cleanTraceID == "" {
+			return nil, fmt.Errorf("trace_id is required")
+		}
+		lenses, err := s.store.ListLenses(ctx, "")
+		if err != nil {
+			return nil, err
+		}
+		spans := make([]map[string]any, 0)
+		logs := make([]map[string]any, 0)
+		genaiRuns := make([]map[string]any, 0)
+		business := make([]map[string]any, 0)
+
+		for _, l := range lenses {
+			if l.Fields.TraceID == "" || l.Database == "system" {
+				continue
+			}
+			conn, cfg, cErr := s.getConn(ctx, l.ConnectionID)
+			if cErr != nil {
+				continue
+			}
+			phys, _ := s.catalog.GetTable(ctx, l.ConnectionID, conn, l.Database, l.Table)
+			ro := true
+			if cfg != nil {
+				ro = cfg.ReadOnly
+			}
+			piped := fmt.Sprintf("%s.%s | where %s == %q | limit 100", l.Database, l.Table, l.Fields.TraceID, cleanTraceID)
+			execReq, rep, gErr := s.guardrail.CompileAndPreflight(ctx, principal, ql.QueryInput{
+				Mode:  ql.ModePiped,
+				Query: piped,
+				Limit: 100,
+			}, &l, phys, conn, ro)
+			if gErr != nil || rep.Risk == guardrail.RiskBlocked {
+				continue
+			}
+			rows, _, qErr := conn.QueryJSONRows(ctx, *execReq)
+			if qErr != nil || len(rows) == 0 {
+				continue
+			}
+			switch {
+			case l.Kind == semantic.SignalTraces || (l.Kind == semantic.SignalAITraces && l.Fields.ParentSpanID != ""):
+				spans = append(spans, rows...)
+			case l.Kind == semantic.SignalAITraces:
+				genaiRuns = append(genaiRuns, rows...)
+			case l.Kind == semantic.SignalLogs:
+				logs = append(logs, rows...)
+			default:
+				business = append(business, rows...)
+			}
+		}
+		return map[string]any{
+			"trace_id":        cleanTraceID,
+			"spans":           spans,
+			"correlated_logs": logs,
+			"genai_runs":      genaiRuns,
+			"business_events": business,
 		}, nil
 
 	case "analyze_anomaly_diff":
@@ -255,15 +397,29 @@ func (s *Service) CallToolDirect(ctx context.Context, principal plugin.Principal
 		if err != nil {
 			return nil, err
 		}
+		pol, err := s.policy.EvaluatePolicy(ctx, principal, lens.ID, lens.Database, lens.Table)
+		if err != nil {
+			return nil, err
+		}
 		hours := args.LookbackHours
 		if hours <= 0 {
 			hours = 6
 		}
 		end := time.Now().UTC()
 		start := end.Add(-time.Duration(hours) * time.Hour)
+		var spikeStart, spikeEnd time.Time
+		if args.SpikeStart != "" {
+			spikeStart, _ = time.Parse(time.RFC3339, args.SpikeStart)
+		}
+		if args.SpikeEnd != "" {
+			spikeEnd, _ = time.Parse(time.RFC3339, args.SpikeEnd)
+		}
 		return bubbleup.Analyze(ctx, conn, lens, phys, bubbleup.Request{
 			DatasetID:        args.DatasetID,
 			AnomalyPredicate: args.AnomalyPredicate,
+			SpikeStart:       spikeStart,
+			SpikeEnd:         spikeEnd,
+			Policy:           pol,
 			StartTime:        start,
 			EndTime:          end,
 		})
@@ -282,18 +438,23 @@ func (s *Service) CallToolDirect(ctx context.Context, principal plugin.Principal
 			return nil, err
 		}
 		phys, _ := s.catalog.GetTable(ctx, lens.ConnectionID, conn, lens.Database, lens.Table)
+		pol, err := s.policy.EvaluatePolicy(ctx, principal, lens.ID, lens.Database, lens.Table)
+		if err != nil {
+			return nil, err
+		}
 		hours := args.LookbackHours
 		if hours <= 0 {
 			hours = 6
 		}
-		end := time.Now().UTC()
-		start := end.Add(-time.Duration(hours) * time.Hour)
 		limit := args.Limit
 		if limit <= 0 {
 			limit = 25
 		}
+		end := time.Now().UTC()
+		start := end.Add(-time.Duration(hours) * time.Hour)
 		return patterns.Cluster(ctx, conn, lens, phys, patterns.Request{
 			BaseQuery: args.PipedQuery,
+			Policy:    pol,
 			StartTime: start,
 			EndTime:   end,
 			Limit:     limit,
@@ -317,14 +478,22 @@ func (s *Service) CallToolDirect(ctx context.Context, principal plugin.Principal
 				return nil, err
 			}
 			for i := range lenses {
-				for _, c := range lenses[i].Capabilities() {
-					if c == "trace_waterfall" {
-						traceLens = &lenses[i]
+				if lenses[i].Fields.ParentSpanID != "" && (lenses[i].Kind == semantic.SignalTraces || lenses[i].Kind == semantic.SignalAITraces) {
+					traceLens = &lenses[i]
+					break
+				}
+			}
+			if traceLens == nil {
+				for i := range lenses {
+					for _, c := range lenses[i].Capabilities() {
+						if c == "trace_waterfall" {
+							traceLens = &lenses[i]
+							break
+						}
+					}
+					if traceLens != nil {
 						break
 					}
-				}
-				if traceLens != nil {
-					break
 				}
 			}
 		}
@@ -344,6 +513,15 @@ func (s *Service) CallToolDirect(ctx context.Context, principal plugin.Principal
 		return topology.Build(ctx, conn, traceLens, start, end)
 
 	case "inspect_finops_health":
+		if principal.TenantID != "" && principal.TenantID != "default" {
+			role := ""
+			if len(principal.Roles) > 0 {
+				role = strings.ToLower(principal.Roles[0])
+			}
+			if role != "admin" {
+				return nil, fmt.Errorf("RBAC policy restricts cluster-wide system.query_log FinOps telemetry to admin principals")
+			}
+		}
 		var args FinOpsArgs
 		if len(rawArgs) > 0 {
 			_ = json.Unmarshal(rawArgs, &args)
@@ -355,27 +533,18 @@ func (s *Service) CallToolDirect(ctx context.Context, principal plugin.Principal
 				connID = conns[0].ID
 			}
 		}
-		conn, cfg, err := s.getConn(ctx, connID)
+		conn, _, err := s.getConn(ctx, connID)
 		if err != nil {
 			return nil, err
 		}
-		dbFilter := args.Database
-		if dbFilter == "" && cfg != nil {
-			dbFilter = cfg.Database
-		}
-		return finops.InspectCluster(ctx, conn, dbFilter)
+		return finops.InspectCluster(ctx, conn, args.Database)
 
 	default:
 		return nil, fmt.Errorf("unknown MCP tool %q", name)
 	}
 }
 
-func (s *Service) prepareGuardedQuery(ctx context.Context, principal plugin.Principal, datasetID, pipedQuery string, lookbackHours int) (*storage.QueryExecutionRequest, *guardrail.PreflightReport, error) {
-	req, rep, _, err := s.prepareGuardedQueryWithConn(ctx, principal, datasetID, pipedQuery, lookbackHours)
-	return req, rep, err
-}
-
-func (s *Service) prepareGuardedQueryWithConn(ctx context.Context, principal plugin.Principal, datasetID, pipedQuery string, lookbackHours int) (*storage.QueryExecutionRequest, *guardrail.PreflightReport, storage.EngineConn, error) {
+func (s *Service) prepareGuardedQueryWithConn(ctx context.Context, principal plugin.Principal, datasetID, queryStr, modeStr string, lookbackHours int) (*storage.QueryExecutionRequest, *guardrail.PreflightReport, storage.EngineConn, error) {
 	lens, err := s.store.GetLens(ctx, datasetID)
 	if err != nil {
 		return nil, nil, nil, err
@@ -395,10 +564,14 @@ func (s *Service) prepareGuardedQueryWithConn(ctx context.Context, principal plu
 	if cfg != nil {
 		ro = cfg.ReadOnly
 	}
+	mode := ql.ModePiped
+	if strings.EqualFold(modeStr, "sql") {
+		mode = ql.ModeRawSQL
+	}
 
 	execReq, report, err := s.guardrail.CompileAndPreflight(ctx, principal, ql.QueryInput{
-		Mode:      ql.ModePiped,
-		Query:     pipedQuery,
+		Mode:      mode,
+		Query:     queryStr,
 		StartTime: start,
 		EndTime:   end,
 		Limit:     100,
@@ -425,8 +598,17 @@ func (s *Service) BuildMCPServer() *mcp.Server {
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "inspect_table_keys",
+		Description: "Inspect physical MergeTree sorting keys, partition keys, mark counts, and ranked [PK #1]/[LowCard]/[JSON] columns.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, args InspectTableKeysArgs) (*mcp.CallToolResult, any, error) {
+		raw, _ := json.Marshal(args)
+		res, err := s.CallToolDirect(ctx, p, "inspect_table_keys", raw)
+		return toMCPResult(res, err)
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "preflight_query",
-		Description: "Run ClickHouse EXPLAIN indexes = 1 pre-flight on a piped query before execution.",
+		Description: "Run ClickHouse EXPLAIN indexes = 1 pre-flight on a piped or SQL query before execution.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args PreflightArgs) (*mcp.CallToolResult, any, error) {
 		raw, _ := json.Marshal(args)
 		res, err := s.CallToolDirect(ctx, p, "preflight_query", raw)
@@ -435,7 +617,7 @@ func (s *Service) BuildMCPServer() *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "execute_piped_query",
-		Description: "Execute a cost-guarded Granule piped query against ClickHouse.",
+		Description: "Execute a cost-guarded Granule piped or SQL query against ClickHouse.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args ExecuteArgs) (*mcp.CallToolResult, any, error) {
 		raw, _ := json.Marshal(args)
 		res, err := s.CallToolDirect(ctx, p, "execute_piped_query", raw)
@@ -443,8 +625,17 @@ func (s *Service) BuildMCPServer() *mcp.Server {
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "correlate_trace_and_business",
+		Description: "Correlate a trace_id / cart_trace_id across OTel spans, logs, GenAI agent runs, and commerce orders under RBAC & PII masking.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, args CorrelateTraceArgs) (*mcp.CallToolResult, any, error) {
+		raw, _ := json.Marshal(args)
+		res, err := s.CallToolDirect(ctx, p, "correlate_trace_and_business", raw)
+		return toMCPResult(res, err)
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "analyze_anomaly_diff",
-		Description: "Run in-database BubbleUp differential root-cause correlation on an anomaly predicate.",
+		Description: "Run in-database BubbleUp differential root-cause correlation on a spike window or anomaly predicate.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args AnomalyDiffArgs) (*mcp.CallToolResult, any, error) {
 		raw, _ := json.Marshal(args)
 		res, err := s.CallToolDirect(ctx, p, "analyze_anomaly_diff", raw)

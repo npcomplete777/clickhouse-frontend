@@ -23,30 +23,32 @@ const (
 
 // PreflightReport is returned to the UI and MCP callers before query execution.
 type PreflightReport struct {
-	CompiledSQL          string                `json:"compiled_sql"`
-	HistogramSQL         string                `json:"histogram_sql,omitempty"`
-	NormalizedPiped      string                `json:"normalized_piped,omitempty"`
-	Chips                []ql.FilterChip       `json:"chips,omitempty"`
-	HasAggregation       bool                  `json:"has_aggregation"`
-	Risk                 RiskLevel             `json:"risk"`
-	PrimaryKeyHit        bool                  `json:"primary_key_hit"`
-	PartitionHit         bool                  `json:"partition_hit"`
-	SearchAlgorithm      string                `json:"search_algorithm,omitempty"`
-	KeyCondition         string                `json:"key_condition,omitempty"`
-	SortingKey           string                `json:"sorting_key,omitempty"`
-	SelectedParts        uint64                `json:"selected_parts"`
-	TotalParts           uint64                `json:"total_parts"`
-	SelectedGranules     uint64                `json:"selected_granules"`
-	TotalGranules        uint64                `json:"total_granules"`
-	PruningRatioPct      float64               `json:"pruning_ratio_pct"`
-	EstimatedBytesToRead uint64                `json:"estimated_bytes_to_read"`
-	BudgetBytesLimit     uint64                `json:"budget_bytes_limit"`
-	ExplainLatencyMs     float64               `json:"explain_latency_ms"`
-	Warnings             []string              `json:"warnings,omitempty"`
-	SuggestedFix         string                `json:"suggested_fix,omitempty"`
-	SuggestedPipedPatch  string                `json:"suggested_piped_patch,omitempty"`
-	AppliedRewrites      []string              `json:"applied_rewrites,omitempty"`
-	PolicyRules          []string              `json:"policy_rules,omitempty"`
+	CompiledSQL          string                      `json:"compiled_sql"`
+	HistogramSQL         string                      `json:"histogram_sql,omitempty"`
+	NormalizedPiped      string                      `json:"normalized_piped,omitempty"`
+	Chips                []ql.FilterChip             `json:"chips,omitempty"`
+	HasAggregation       bool                        `json:"has_aggregation"`
+	Risk                 RiskLevel                   `json:"risk"`
+	PrimaryKeyHit        bool                        `json:"primary_key_hit"`
+	PartitionHit         bool                        `json:"partition_hit"`
+	SearchAlgorithm      string                      `json:"search_algorithm,omitempty"`
+	KeyCondition         string                      `json:"key_condition,omitempty"`
+	SortingKey           string                      `json:"sorting_key,omitempty"`
+	SelectedParts        uint64                      `json:"selected_parts"`
+	TotalParts           uint64                      `json:"total_parts"`
+	SelectedGranules     uint64                      `json:"selected_granules"`
+	TotalGranules        uint64                      `json:"total_granules"`
+	PruningRatioPct      float64                     `json:"pruning_ratio_pct"`
+	EstimatedBytesToRead uint64                      `json:"estimated_bytes_to_read"`
+	BudgetBytesLimit     uint64                      `json:"budget_bytes_limit"`
+	ExplainLatencyMs     float64                     `json:"explain_latency_ms"`
+	Warnings             []string                    `json:"warnings,omitempty"`
+	BlockKind            string                      `json:"block_kind,omitempty"`   // "readonly" | "policy" | "budget" | "quota"
+	BlockReason          string                      `json:"block_reason,omitempty"` // the check that actually blocked
+	SuggestedFix         string                      `json:"suggested_fix,omitempty"`
+	SuggestedPipedPatch  string                      `json:"suggested_piped_patch,omitempty"`
+	AppliedRewrites      []string                    `json:"applied_rewrites,omitempty"`
+	PolicyRules          []string                    `json:"policy_rules,omitempty"`
 	Indexes              []storage.ExplainIndexUsage `json:"indexes,omitempty"`
 }
 
@@ -97,24 +99,85 @@ func (e *Engine) CompileAndPreflight(
 
 	// 2. Enforce read-only safety on Raw SQL before touching ClickHouse
 	if input.Mode == ql.ModeRawSQL && isMutatingSQL(input.Query) {
-		return nil, &PreflightReport{
+		msg := "Mutating DDL/DML statements (INSERT, ALTER, DROP, TRUNCATE, OPTIMIZE) are blocked in Explorer query pipeline."
+		return blockedRequest(input.Query), &PreflightReport{
 			CompiledSQL: input.Query,
 			Risk:        RiskBlocked,
-			Warnings:    []string{"Mutating DDL/DML statements (INSERT, ALTER, DROP, TRUNCATE, OPTIMIZE) are blocked in Explorer query pipeline."},
+			Warnings:    []string{msg},
+			BlockKind:   BlockReadOnly,
+			BlockReason: msg,
 		}, nil
+	}
+
+	sqlRewriter, hasSQLRewriter := e.policy.(plugin.SQLPolicyRewriter)
+	upperInput := strings.ToUpper(input.Query)
+	delegateToASTRewriter := hasSQLRewriter && (input.Mode == ql.ModeRawSQL || strings.Contains(upperInput, "| JOIN ") || strings.Contains(upperInput, "\n| JOIN "))
+
+	compilePolicy := polMut
+	if delegateToASTRewriter {
+		// Let SQLPolicyRewriter handle multi-table / CTE / subquery / JOIN governance in one unified AST pass
+		compilePolicy = plugin.PolicyMutation{QuotaKey: polMut.QuotaKey}
 	}
 
 	// 3. Compile Piped AST or Raw SQL
 	compRes, err := ql.Compile(input, ql.CompileContext{
 		Lens:         lens,
 		Physical:     phys,
-		Policy:       polMut,
+		Policy:       compilePolicy,
 		StartTime:    input.StartTime,
 		EndTime:      input.EndTime,
 		DefaultLimit: input.Limit,
 	})
 	if err != nil {
 		return nil, nil, err
+	}
+
+	appliedRules := append([]string{}, polMut.AppliedRules...)
+	if delegateToASTRewriter {
+		dbCache := make(map[string][]storage.TablePhysicalMeta)
+		resolver := func(db, tbl string) *plugin.TableSchemaView {
+			if phys != nil && strings.EqualFold(db, phys.Database) && strings.EqualFold(tbl, phys.Name) {
+				return toSchemaView(phys)
+			}
+			if conn == nil {
+				return nil
+			}
+			tables, cached := dbCache[db]
+			if !cached {
+				fetched, iErr := conn.IntrospectCatalog(ctx, db)
+				if iErr == nil {
+					tables = fetched
+					dbCache[db] = tables
+				}
+			}
+			for i := range tables {
+				if strings.EqualFold(tables[i].Database, db) && strings.EqualFold(tables[i].Name, tbl) {
+					return toSchemaView(&tables[i])
+				}
+			}
+			return nil
+		}
+
+		defaultDB := dbName
+		if defaultDB == "" {
+			defaultDB = "default"
+		}
+		rewrittenSQL, rwRules, rwErr := sqlRewriter.RewriteGovernedSQL(ctx, principal, defaultDB, compRes.SQL, resolver)
+		if rwErr != nil {
+			return blockedRequest(compRes.SQL), &PreflightReport{
+				CompiledSQL: compRes.SQL,
+				Risk:        RiskBlocked,
+				Warnings:    []string{rwErr.Error()},
+				BlockKind:   BlockPolicy,
+				BlockReason: rwErr.Error(),
+				PolicyRules: appliedRules,
+			}, nil
+		}
+		compRes.SQL = rewrittenSQL
+		if len(rwRules) > 0 {
+			appliedRules = rwRules
+			compRes.AppliedRewrites = append(compRes.AppliedRewrites, "Applied multi-table AST governance & PII projection policy")
+		}
 	}
 
 	// 4. Compute execution limits (merging defaults, DatasetLens guardrails, and EE role quotas)
@@ -150,6 +213,11 @@ func (e *Engine) CompileAndPreflight(
 		return nil, nil, err
 	}
 
+	// A key condition alone isn't a "PK hit": a time bound on a non-leading sorting-key column
+	// makes ClickHouse run a generic exclusion search that can still select every mark.
+	// Only a leading-prefix binary search counts.
+	prefixHit := plan.PrimaryKeyHit && !strings.EqualFold(plan.SearchAlgorithm, "generic exclusion search")
+
 	report := &PreflightReport{
 		CompiledSQL:      compRes.SQL,
 		HistogramSQL:     compRes.HistogramSQL,
@@ -157,7 +225,7 @@ func (e *Engine) CompileAndPreflight(
 		Chips:            compRes.Chips,
 		HasAggregation:   compRes.HasAggregation,
 		Risk:             RiskOptimal,
-		PrimaryKeyHit:    plan.PrimaryKeyHit,
+		PrimaryKeyHit:    prefixHit,
 		PartitionHit:     plan.PartitionHit,
 		SearchAlgorithm:  plan.SearchAlgorithm,
 		KeyCondition:     plan.KeyCondition,
@@ -168,7 +236,7 @@ func (e *Engine) CompileAndPreflight(
 		BudgetBytesLimit: finalLimits.MaxBytesToRead,
 		ExplainLatencyMs: float64(plan.ExplainLatency.Microseconds()) / 1000.0,
 		AppliedRewrites:  append([]string{}, compRes.AppliedRewrites...),
-		PolicyRules:      polMut.AppliedRules,
+		PolicyRules:      appliedRules,
 		Indexes:          plan.Indexes,
 	}
 
@@ -215,13 +283,52 @@ func (e *Engine) CompileAndPreflight(
 		}
 	}
 
-	// 7. Hard byte-budget circuit breaker check
+	// 7. Hard byte-budget & optional plugin mark/byte quota circuit breaker check
 	if finalLimits.MaxBytesToRead > 0 && report.EstimatedBytesToRead > finalLimits.MaxBytesToRead {
+		msg := fmt.Sprintf("Estimated scan (%s) exceeds dataset/role guardrail budget (%s).",
+			formatBytesHuman(report.EstimatedBytesToRead), formatBytesHuman(finalLimits.MaxBytesToRead))
 		report.Risk = RiskBlocked
-		report.Warnings = append(report.Warnings,
-			fmt.Sprintf("Estimated scan (%s) exceeds dataset/role guardrail budget (%s).",
-				formatBytesHuman(report.EstimatedBytesToRead), formatBytesHuman(finalLimits.MaxBytesToRead)),
-		)
+		report.Warnings = append(report.Warnings, msg)
+		report.BlockKind = BlockBudget
+		report.BlockReason = msg
+	}
+
+	if quotaChecker, ok := e.policy.(plugin.PreflightQuotaChecker); ok {
+		var skCols []string
+		sortingKey := ""
+		if phys != nil {
+			sortingKey = phys.SortingKey
+			skCols = phys.SortingKeyColumns
+		}
+		qDec := quotaChecker.CheckPreflightQuota(ctx, principal, plugin.PreflightMetrics{
+			Database:         dbName,
+			Table:            tblName,
+			SortingKey:       sortingKey,
+			SortingKeyCols:   skCols,
+			PrimaryKeyHit:    prefixHit,
+			SelectedGranules: report.SelectedGranules,
+			TotalGranules:    report.TotalGranules,
+			EstimatedBytes:   report.EstimatedBytesToRead,
+		})
+		if !qDec.Allowed {
+			report.Risk = RiskBlocked
+			if report.BlockKind == "" {
+				report.BlockKind = BlockQuota
+				report.BlockReason = qDec.Reason
+				if report.BlockReason == "" {
+					report.BlockReason = "Scan exceeds the team/role mark or byte quota."
+				}
+			}
+			if qDec.Reason != "" {
+				report.Warnings = append(report.Warnings, qDec.Reason)
+			}
+			if qDec.SuggestedFix != "" {
+				report.SuggestedFix = qDec.SuggestedFix
+			}
+			if qDec.SuggestedPipedPatch != "" {
+				report.SuggestedPipedPatch = qDec.SuggestedPipedPatch
+			}
+		}
 	}
 
 	quotaKey := polMut.QuotaKey
@@ -270,6 +377,53 @@ func isMutatingSQL(raw string) bool {
 		return true
 	}
 	return false
+}
+
+// Block kinds. Readonly and policy blocks are authorization decisions and can never be overridden;
+// budget and quota blocks are cost decisions.
+const (
+	BlockReadOnly = "readonly"
+	BlockPolicy   = "policy"
+	BlockBudget   = "budget"
+	BlockQuota    = "quota"
+)
+
+// IsAuthorizationBlock reports whether a blocked report must never be overridden by the caller.
+func (r *PreflightReport) IsAuthorizationBlock() bool {
+	return r != nil && (r.BlockKind == BlockReadOnly || r.BlockKind == BlockPolicy)
+}
+
+// blockedRequest returns a non-executable request stub so callers that audit or log a blocked
+// query always have a QueryID and never dereference nil.
+func blockedRequest(sql string) *storage.QueryExecutionRequest {
+	return &storage.QueryExecutionRequest{
+		QueryID: fmt.Sprintf("chs_blocked_%d", time.Now().UnixNano()),
+		SQL:     sql,
+	}
+}
+
+func toSchemaView(phys *storage.TablePhysicalMeta) *plugin.TableSchemaView {
+	if phys == nil {
+		return nil
+	}
+	cols := make([]plugin.ColumnView, 0, len(phys.Columns))
+	for _, c := range phys.Columns {
+		isNum := strings.HasPrefix(c.Type, "Int") ||
+			strings.HasPrefix(c.Type, "UInt") ||
+			strings.HasPrefix(c.Type, "Float") ||
+			strings.HasPrefix(c.Type, "Decimal")
+		cols = append(cols, plugin.ColumnView{
+			Name:      c.Name,
+			Type:      c.Type,
+			IsNumeric: isNum,
+		})
+	}
+	return &plugin.TableSchemaView{
+		Database: phys.Database,
+		Table:    phys.Name,
+		Engine:   phys.Engine,
+		Columns:  cols,
+	}
 }
 
 func formatBytesHuman(b uint64) string {

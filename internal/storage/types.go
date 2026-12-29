@@ -6,12 +6,12 @@ import "time"
 type IndexTier string
 
 const (
-	TierPrimaryKeyPrefix IndexTier = "pk_prefix"      // First column in ORDER BY / PRIMARY KEY (binary search)
-	TierSortingKey       IndexTier = "sorting_key"    // Subsequent column in ORDER BY (generic exclusion search)
-	TierPartitionKey     IndexTier = "partition_key"  // Partition pruning key
+	TierPrimaryKeyPrefix IndexTier = "pk_prefix"       // First column in ORDER BY / PRIMARY KEY (binary search)
+	TierSortingKey       IndexTier = "sorting_key"     // Subsequent column in ORDER BY (generic exclusion search)
+	TierPartitionKey     IndexTier = "partition_key"   // Partition pruning key
 	TierLowCardinality   IndexTier = "low_cardinality" // Dictionary-encoded column (fast PREWHERE)
-	TierAttributeBag     IndexTier = "attribute_bag"  // Native JSON or Map dynamic bag
-	TierUnindexed        IndexTier = "unindexed"      // Full column scan if filtered alone
+	TierAttributeBag     IndexTier = "attribute_bag"   // Native JSON or Map dynamic bag
+	TierUnindexed        IndexTier = "unindexed"       // Full column scan if filtered alone
 )
 
 // ColumnPhysicalMeta describes a physical column from system.columns & system.parts_columns.

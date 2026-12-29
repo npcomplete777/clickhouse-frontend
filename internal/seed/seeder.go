@@ -24,9 +24,9 @@ type Summary struct {
 }
 
 // EnsureDemoWorkspace provisions the Meridian Grid production telemetry dataset:
-//   1. settlement_ledger  — Brownfield financial + GPU compute clearing table (MergeTree + Native JSON + Map)
-//   2. runtime_logs       — Systems-level microservice telemetry logs (Native JSON + Map)
-//   3. distributed_spans  — Multi-hop RPC call graphs + autonomous SRE arbiter agent trajectories
+//  1. settlement_ledger  — Brownfield financial + GPU compute clearing table (MergeTree + Native JSON + Map)
+//  2. runtime_logs       — Systems-level microservice telemetry logs (Native JSON + Map)
+//  3. distributed_spans  — Multi-hop RPC call graphs + autonomous SRE arbiter agent trajectories
 //
 // Embedded scenario ("Incident #409 — 16:40 UTC Virginia TLS Session-Ticket Exhaustion"):
 // Commit 9f4c1a2 disabled TLS 1.3 session resumption on stripe-treasury-legacy in iad-us-1,

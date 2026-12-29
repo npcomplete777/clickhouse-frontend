@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowUpRight, Play } from 'lucide-react';
-import { BubbleUpResult, DatasetLens } from '../types/api';
+import { BubbleUpResult, DatasetLens, SimGovernanceProfile } from '../types/api';
 import { api } from '../lib/api';
 import { SelectMenu } from './ui/SelectMenu';
 
@@ -8,21 +8,44 @@ interface BubbleUpViewProps {
   lenses: DatasetLens[];
   initialLensId: string;
   initialPredicate: string;
+  governance?: SimGovernanceProfile;
   onInvestigateInExplorer: (lensId: string, pipedQuery: string) => void;
   onToast: (msg: string) => void;
+}
+
+function defaultPredicateForLens(lens?: DatasetLens): string {
+  if (!lens) return 'status == "ERROR"';
+  if (lens.table === 'orders_wide' || lens.table === 'commerce.orders_wide') {
+    return 'checkout_status == "gateway_502_abandoned"';
+  }
+  if (lens.table === 'traces' || lens.table === 'otel.traces') {
+    return 'status_code == "ERROR"';
+  }
+  if (lens.table === 'logs' || lens.table === 'otel.logs') {
+    return 'severity_text == "ERROR"';
+  }
+  if (lens.table === 'agent_runs' || lens.table === 'genai.agent_runs') {
+    return 'status == "error"';
+  }
+  if (lens.table === 'settlement_ledger') {
+    return 'settlement_status == "rail_timeout"';
+  }
+  if (lens.kind === 'logs') return 'level == "ERROR"';
+  return 'status == "ERROR"';
 }
 
 export const BubbleUpView: React.FC<BubbleUpViewProps> = ({
   lenses,
   initialLensId,
   initialPredicate,
+  governance,
   onInvestigateInExplorer,
   onToast,
 }) => {
   const eligibleLenses = lenses.filter((l) => l.database !== 'system');
   const [datasetId, setDatasetId] = useState<string>(initialLensId || eligibleLenses[0]?.id || '');
   const [predicate, setPredicate] = useState<string>(
-    initialPredicate || 'settlement_status == "rail_timeout"',
+    initialPredicate || defaultPredicateForLens(lenses.find((l) => l.id === initialLensId) || eligibleLenses[0]),
   );
   const [lookback, setLookback] = useState<string>('6h');
   const [result, setResult] = useState<BubbleUpResult | null>(null);
@@ -40,11 +63,14 @@ export const BubbleUpView: React.FC<BubbleUpViewProps> = ({
     if (!ds || !pred.trim()) return;
     setLoading(true);
     try {
-      const res = await api.runBubbleUp({
-        dataset_id: ds,
-        anomaly_predicate: pred,
-        lookback,
-      });
+      const res = await api.runBubbleUp(
+        {
+          dataset_id: ds,
+          anomaly_predicate: pred,
+          lookback,
+        },
+        governance,
+      );
       setResult(res);
     } catch (err: unknown) {
       onToast(err instanceof Error ? err.message : 'Differential query failed');
@@ -55,12 +81,28 @@ export const BubbleUpView: React.FC<BubbleUpViewProps> = ({
 
   useEffect(() => {
     if (datasetId && predicate) {
-      runAnalysis(datasetId, predicate);
+      void runAnalysis(datasetId, predicate);
     }
-  }, [datasetId, lookback]);
+  }, [datasetId, lookback, governance?.id]);
 
-  const presets = () => {
+  const presets = (): string[] => {
     if (!activeLens) return [];
+    if (activeLens.table === 'orders_wide' || activeLens.table === 'commerce.orders_wide') {
+      return [
+        'checkout_status == "gateway_502_abandoned"',
+        'order_total_cents >= 50000',
+        'payment_gateway == "stripe-eu-fallback"',
+      ];
+    }
+    if (activeLens.table === 'traces' || activeLens.table === 'otel.traces') {
+      return ['status_code == "ERROR"', 'http_status >= 500', 'duration_ms >= 800'];
+    }
+    if (activeLens.table === 'logs' || activeLens.table === 'otel.logs') {
+      return ['severity_text == "ERROR"', 'severity_text == "WARN"'];
+    }
+    if (activeLens.table === 'agent_runs' || activeLens.table === 'genai.agent_runs') {
+      return ['status == "error"', 'latency_ms >= 1500'];
+    }
     if (activeLens.table === 'settlement_ledger') {
       return [
         'settlement_status == "rail_timeout"',
@@ -85,10 +127,7 @@ export const BubbleUpView: React.FC<BubbleUpViewProps> = ({
             onChange={(nextId) => {
               setDatasetId(nextId);
               const nextLens = lenses.find((l) => l.id === nextId);
-              if (nextLens?.table === 'settlement_ledger')
-                setPredicate('settlement_status == "rail_timeout"');
-              else if (nextLens?.kind === 'logs') setPredicate('level == "ERROR"');
-              else setPredicate('status == "ERROR"');
+              setPredicate(defaultPredicateForLens(nextLens));
             }}
             widthClass="w-72"
             options={eligibleLenses.map((l) => ({
@@ -105,7 +144,7 @@ export const BubbleUpView: React.FC<BubbleUpViewProps> = ({
               value={predicate}
               onChange={(e) => setPredicate(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') runAnalysis();
+                if (e.key === 'Enter') void runAnalysis();
               }}
               className="flex-1 bg-transparent text-xs font-mono text-[#ededf0] focus:outline-none"
             />
@@ -136,7 +175,7 @@ export const BubbleUpView: React.FC<BubbleUpViewProps> = ({
 
           <button
             type="button"
-            onClick={() => runAnalysis()}
+            onClick={() => void runAnalysis()}
             disabled={loading}
             className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-[#e5a93c] hover:bg-[#f0b84d] text-[#0a0a0c] font-semibold text-xs cursor-pointer"
           >
@@ -153,7 +192,7 @@ export const BubbleUpView: React.FC<BubbleUpViewProps> = ({
               type="button"
               onClick={() => {
                 setPredicate(p);
-                runAnalysis(datasetId, p);
+                void runAnalysis(datasetId, p);
               }}
               className={`px-2 py-0.5 rounded text-[11px] font-mono border cursor-pointer ${
                 predicate === p
@@ -208,7 +247,10 @@ export const BubbleUpView: React.FC<BubbleUpViewProps> = ({
               >
                 <div>
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-xs font-semibold text-white truncate" title={dim.field}>
+                    <span
+                      className="font-mono text-xs font-semibold text-white truncate"
+                      title={dim.field}
+                    >
                       {dim.field}
                     </span>
                     <span className="text-[10px] font-mono text-[#666672] lowercase">
@@ -216,7 +258,8 @@ export const BubbleUpView: React.FC<BubbleUpViewProps> = ({
                     </span>
                   </div>
                   <div className="text-[11px] font-mono text-[#8a8a96] mt-0.5 mb-3">
-                    Δ <strong className="text-[#e5a93c]">+{dim.max_abs_delta}%</strong> · {dim.top_divergent}
+                    Δ <strong className="text-[#e5a93c]">+{dim.max_abs_delta}%</strong> ·{' '}
+                    {dim.top_divergent}
                   </div>
 
                   <div className="space-y-2.5">
@@ -227,7 +270,9 @@ export const BubbleUpView: React.FC<BubbleUpViewProps> = ({
                             {v.value}
                           </span>
                           <span className="text-[#8a8a96] shrink-0">
-                            <strong className={v.delta_pct > 10 ? 'text-[#ededf0]' : 'text-[#8a8a96]'}>
+                            <strong
+                              className={v.delta_pct > 10 ? 'text-[#ededf0]' : 'text-[#8a8a96]'}
+                            >
                               {v.anomaly_pct}%
                             </strong>{' '}
                             <span className="text-[#585864]">vs {v.baseline_pct}%</span>
@@ -255,8 +300,17 @@ export const BubbleUpView: React.FC<BubbleUpViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    const tbl = activeLens?.table || '';
-                    const q = `${tbl}\n| where ${result.anomaly_predicate}\n| where ${dim.piped_filter}\n| limit 250`;
+                    const tbl =
+                      activeLens?.database && !activeLens.table.includes('.')
+                        ? `${activeLens.database}.${activeLens.table}`
+                        : activeLens?.table || '';
+                    const whereLines = [
+                      result.anomaly_predicate ? `| where ${result.anomaly_predicate}` : '',
+                      `| where ${dim.piped_filter}`,
+                    ]
+                      .filter(Boolean)
+                      .join('\n');
+                    const q = `${tbl}\n${whereLines}\n| limit 250`;
                     onInvestigateInExplorer(datasetId, q);
                   }}
                   className="w-full inline-flex items-center justify-between px-2.5 py-1.5 rounded bg-[#18181e] hover:bg-[#22222b] border border-[#282832] text-xs text-[#d4d4dc] hover:text-white transition cursor-pointer"

@@ -42,6 +42,8 @@ type StageKind string
 
 const (
 	StageWhere     StageKind = "where"
+	StageSearch    StageKind = "search"
+	StageJoin      StageKind = "join"
 	StageExtend    StageKind = "extend"
 	StageProject   StageKind = "project"
 	StageSummarize StageKind = "summarize"
@@ -52,6 +54,8 @@ const (
 type Stage struct {
 	Kind      StageKind       `json:"kind"`
 	Where     *WhereStage     `json:"where,omitempty"`
+	Search    *SearchStage    `json:"search,omitempty"`
+	Join      *JoinStage      `json:"join,omitempty"`
 	Extend    *ExtendStage    `json:"extend,omitempty"`
 	Project   *ProjectStage   `json:"project,omitempty"`
 	Summarize *SummarizeStage `json:"summarize,omitempty"`
@@ -61,6 +65,17 @@ type Stage struct {
 
 type WhereStage struct {
 	Expr Expr `json:"expr"`
+}
+
+type SearchStage struct {
+	Term string `json:"term"`
+}
+
+type JoinStage struct {
+	Kind        string `json:"kind"`
+	TargetTable string `json:"target_table"`
+	LeftField   string `json:"left_field"`
+	RightField  string `json:"right_field"`
 }
 
 type ExtendStage struct {

@@ -10,10 +10,12 @@ import (
 )
 
 // Provider stub compiled when -tags nochdb is used for stateless cloud control-plane images.
-type Provider struct{}
+type Provider struct {
+	dataPath string
+}
 
-func NewProvider(_ string) (*Provider, error) {
-	return &Provider{}, nil
+func NewProvider(dataPath string) (*Provider, error) {
+	return &Provider{dataPath: dataPath}, nil
 }
 
 func (p *Provider) Mode() storage.DeploymentMode {
@@ -21,7 +23,7 @@ func (p *Provider) Mode() storage.DeploymentMode {
 }
 
 func (p *Provider) DataPath() string {
-	return ""
+	return p.dataPath
 }
 
 func (p *Provider) Open(_ context.Context, _ storage.ConnectionConfig) (storage.EngineConn, error) {

@@ -44,18 +44,21 @@ type DatasetLens struct {
 
 // CanonicalMappings binds domain roles to physical ClickHouse column names or expressions.
 type CanonicalMappings struct {
-	Timestamp    string `yaml:"timestamp" json:"timestamp"`
-	Service      string `yaml:"service,omitempty" json:"service,omitempty"`
-	Severity     string `yaml:"severity,omitempty" json:"severity,omitempty"`
-	Body         string `yaml:"body,omitempty" json:"body,omitempty"`
-	TraceID      string `yaml:"trace_id,omitempty" json:"trace_id,omitempty"`
-	SpanID       string `yaml:"span_id,omitempty" json:"span_id,omitempty"`
-	ParentSpanID string `yaml:"parent_span_id,omitempty" json:"parent_span_id,omitempty"`
-	DurationNs   string `yaml:"duration_ns,omitempty" json:"duration_ns,omitempty"`
-	DurationMs   string `yaml:"duration_ms,omitempty" json:"duration_ms,omitempty"`
-	MetricName   string `yaml:"metric_name,omitempty" json:"metric_name,omitempty"`
-	MetricValue  string `yaml:"metric_value,omitempty" json:"metric_value,omitempty"`
-	CostUSD      string `yaml:"cost_usd,omitempty" json:"cost_usd,omitempty"`
+	Timestamp    string   `yaml:"timestamp" json:"timestamp"`
+	Service      string   `yaml:"service,omitempty" json:"service,omitempty"`
+	Severity     string   `yaml:"severity,omitempty" json:"severity,omitempty"`
+	Body         string   `yaml:"body,omitempty" json:"body,omitempty"`
+	TraceID      string   `yaml:"trace_id,omitempty" json:"trace_id,omitempty"`
+	SpanID       string   `yaml:"span_id,omitempty" json:"span_id,omitempty"`
+	ParentSpanID string   `yaml:"parent_span_id,omitempty" json:"parent_span_id,omitempty"`
+	DurationNs   string   `yaml:"duration_ns,omitempty" json:"duration_ns,omitempty"`
+	DurationMs   string   `yaml:"duration_ms,omitempty" json:"duration_ms,omitempty"`
+	MetricName   string   `yaml:"metric_name,omitempty" json:"metric_name,omitempty"`
+	MetricValue  string   `yaml:"metric_value,omitempty" json:"metric_value,omitempty"`
+	CostUSD      string   `yaml:"cost_usd,omitempty" json:"cost_usd,omitempty"`
+	RevenueCents string   `yaml:"revenue_cents,omitempty" json:"revenue_cents,omitempty"`
+	TenantID     string   `yaml:"tenant_id,omitempty" json:"tenant_id,omitempty"`
+	JoinKeys     []string `yaml:"join_keys,omitempty" json:"join_keys,omitempty"`
 }
 
 // AttributeBag instructs the AST SQL compiler how to extract high-cardinality dynamic paths.

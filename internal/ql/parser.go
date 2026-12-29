@@ -211,7 +211,7 @@ func ParsePipeline(input string) (*PipelineAST, error) {
 	if p.cur().typ == tokIdent {
 		firstLower := strings.ToLower(p.cur().val)
 		switch firstLower {
-		case "where", "filter", "extend", "project", "select", "summarize", "stats", "sort", "order", "limit", "take", "head", "top":
+		case "where", "filter", "search", "join", "extend", "project", "select", "summarize", "stats", "sort", "order", "limit", "take", "head", "top":
 		default:
 			ast.Source = p.next().val
 		}
@@ -238,6 +238,26 @@ func ParsePipeline(input string) (*PipelineAST, error) {
 			ast.Stages = append(ast.Stages, Stage{
 				Kind:  StageWhere,
 				Where: &WhereStage{Expr: expr},
+			})
+
+		case "search":
+			st, err := p.parseSearch()
+			if err != nil {
+				return nil, err
+			}
+			ast.Stages = append(ast.Stages, Stage{
+				Kind:   StageSearch,
+				Search: st,
+			})
+
+		case "join":
+			st, err := p.parseJoin()
+			if err != nil {
+				return nil, err
+			}
+			ast.Stages = append(ast.Stages, Stage{
+				Kind: StageJoin,
+				Join: st,
 			})
 
 		case "extend":
@@ -315,6 +335,70 @@ func ParsePipeline(input string) (*PipelineAST, error) {
 	}
 
 	return ast, nil
+}
+
+func (p *parser) parseSearch() (*SearchStage, error) {
+	t := p.cur()
+	switch t.typ {
+	case tokString, tokIdent, tokNumber, tokDuration:
+		p.next()
+		return &SearchStage{Term: t.val}, nil
+	default:
+		return nil, fmt.Errorf("expected search term after 'search', got %q", t.val)
+	}
+}
+
+func (p *parser) parseJoin() (*JoinStage, error) {
+	st := &JoinStage{Kind: "left_any"}
+	if p.cur().typ == tokIdent && strings.EqualFold(p.cur().val, "kind") {
+		p.next()
+		if p.cur().typ != tokOp || (p.cur().val != "=" && p.cur().val != "==") {
+			return nil, fmt.Errorf("expected '=' after 'kind' in join, got %q", p.cur().val)
+		}
+		p.next()
+		if p.cur().typ != tokIdent && p.cur().typ != tokString {
+			return nil, fmt.Errorf("expected join kind after 'kind=', got %q", p.cur().val)
+		}
+		st.Kind = strings.ToLower(p.next().val)
+	}
+
+	if p.cur().typ != tokIdent && p.cur().typ != tokString {
+		return nil, fmt.Errorf("expected target table in join, got %q", p.cur().val)
+	}
+	st.TargetTable = p.next().val
+
+	if !p.matchIdentCI("on") {
+		return nil, fmt.Errorf("expected 'on' after join table %q, got %q", st.TargetTable, p.cur().val)
+	}
+
+	hasParen := false
+	if p.cur().typ == tokLParen {
+		hasParen = true
+		p.next()
+	}
+
+	if p.cur().typ != tokIdent {
+		return nil, fmt.Errorf("expected left join column after 'on', got %q", p.cur().val)
+	}
+	st.LeftField = p.next().val
+
+	if p.cur().typ != tokOp || (p.cur().val != "==" && p.cur().val != "=") {
+		return nil, fmt.Errorf("expected '==' in join condition, got %q", p.cur().val)
+	}
+	p.next()
+
+	if p.cur().typ != tokIdent {
+		return nil, fmt.Errorf("expected right join column after '==', got %q", p.cur().val)
+	}
+	st.RightField = p.next().val
+
+	if hasParen {
+		if p.cur().typ != tokRParen {
+			return nil, fmt.Errorf("expected ')' closing join condition")
+		}
+		p.next()
+	}
+	return st, nil
 }
 
 func (p *parser) parseExtend() (*ExtendStage, error) {
@@ -840,6 +924,18 @@ func FormatPipeline(ast *PipelineAST) string {
 		switch st.Kind {
 		case StageWhere:
 			lines = append(lines, "| where "+formatExpr(st.Where.Expr))
+		case StageSearch:
+			if st.Search != nil {
+				lines = append(lines, "| search "+strconv.Quote(st.Search.Term))
+			}
+		case StageJoin:
+			if st.Join != nil {
+				kind := st.Join.Kind
+				if kind == "" {
+					kind = "left_any"
+				}
+				lines = append(lines, fmt.Sprintf("| join kind=%s %s on %s == %s", kind, st.Join.TargetTable, st.Join.LeftField, st.Join.RightField))
+			}
 		case StageExtend:
 			var parts []string
 			for _, a := range st.Extend.Assignments {

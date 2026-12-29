@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   BookOpen,
@@ -54,6 +54,18 @@ function compactRowCount(n?: number): string {
   return String(n);
 }
 
+function pickInitialLens(fetchedLenses: DatasetLens[]): DatasetLens | undefined {
+  const byQualified = (q: string) =>
+    fetchedLenses.find((l) => `${l.database}.${l.table}` === q || l.table === q);
+  return (
+    byQualified('otel.traces') ||
+    byQualified('commerce.orders_wide') ||
+    fetchedLenses.find((l) => l.table === 'orders_wide') ||
+    fetchedLenses.find((l) => l.table === 'settlement_ledger') ||
+    fetchedLenses[0]
+  );
+}
+
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<TabKey>('explorer');
   const [connections, setConnections] = useState<ConnectionView[]>([]);
@@ -65,7 +77,7 @@ export const App: React.FC = () => {
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
   const [bubbleUpSeed, setBubbleUpSeed] = useState<{ lensId: string; predicate: string }>({
     lensId: '',
-    predicate: 'settlement_status == "rail_timeout"',
+    predicate: 'status_code == "ERROR"',
   });
   const [explorerPatch, setExplorerPatch] = useState<{
     lensId: string;
@@ -98,8 +110,7 @@ export const App: React.FC = () => {
       setLenses(fetchedLenses);
       setActiveLensId((prev) => {
         if (prev && fetchedLenses.some((l) => l.id === prev)) return prev;
-        const ledger = fetchedLenses.find((l) => l.table === 'settlement_ledger');
-        return ledger?.id || fetchedLenses[0]?.id || '';
+        return pickInitialLens(fetchedLenses)?.id || '';
       });
     } catch (err: unknown) {
       showToast(err instanceof Error ? err.message : 'Backend unreachable');
@@ -107,7 +118,7 @@ export const App: React.FC = () => {
   }, [showToast]);
 
   useEffect(() => {
-    loadBootstrap();
+    void loadBootstrap();
   }, [loadBootstrap]);
 
   // Global Keyboard Shortcuts: ⌘K command palette, ? field notes, 1-5 workspace tabs
@@ -139,7 +150,9 @@ export const App: React.FC = () => {
       const res = await api.emitOTLPBurst();
       setSelectedTraceId(res.trace_id);
       setActiveTab('traces');
-      showToast(`OTLP ingested: ${res.ingested_spans} spans + ${res.ingested_logs} logs + 1 ledger row`);
+      showToast(
+        `OTLP ingested: ${res.ingested_spans} spans + ${res.ingested_logs} logs + 1 ledger row`,
+      );
     } catch (err: unknown) {
       showToast(err instanceof Error ? err.message : 'OTLP ingest failed');
     } finally {
@@ -147,14 +160,22 @@ export const App: React.FC = () => {
     }
   };
 
+  const hasMultiDb = useMemo(() => {
+    const dbs = new Set(lenses.map((l) => l.database).filter(Boolean));
+    return dbs.size > 1;
+  }, [lenses]);
+
   const primaryConn = connections[0];
-  const ledgerLens = lenses.find((l) => l.table === 'settlement_ledger') || lenses[0];
+  const primaryLens =
+    pickInitialLens(lenses) ||
+    lenses.find((l) => l.table === 'settlement_ledger') ||
+    lenses[0];
 
   return (
     <div className="h-screen w-screen flex bg-[#0a0a0c] text-[#ededf0] overflow-hidden">
       {/* Left Architectural Studio Rail */}
       <aside className="w-52 shrink-0 border-r border-[#1f1f24] bg-[#0c0c0f] flex flex-col justify-between select-none">
-        <div className="p-2.5 space-y-3">
+        <div className="p-2.5 space-y-3 overflow-y-auto">
           {/* Brand Header */}
           <div className="px-1.5 py-1 flex items-center justify-between">
             <div className="flex items-center gap-2">
@@ -194,6 +215,7 @@ export const App: React.FC = () => {
                 <button
                   key={item.id}
                   type="button"
+                  data-testid={`nav-tab-${item.id}`}
                   onClick={() => setActiveTab(item.id)}
                   className={`w-full px-2.5 py-1.5 rounded flex items-center justify-between text-xs transition cursor-pointer ${
                     active
@@ -219,10 +241,15 @@ export const App: React.FC = () => {
             <div className="space-y-0.5">
               {lenses.map((l) => {
                 const isCur = activeTab === 'explorer' && l.id === activeLensId;
+                const displayLabel =
+                  hasMultiDb && l.database && !l.table.includes('.')
+                    ? `${l.database}.${l.table}`
+                    : l.table;
                 return (
                   <button
                     key={l.id}
                     type="button"
+                    data-testid={`mounted-lens-${l.database}.${l.table}`}
                     onClick={() => {
                       setActiveLensId(l.id);
                       setActiveTab('explorer');
@@ -233,7 +260,9 @@ export const App: React.FC = () => {
                         : 'text-[#7c7c88] hover:text-[#d4d4dc] hover:bg-[#131317]'
                     }`}
                   >
-                    <span className="truncate">{l.table}</span>
+                    <span className="truncate" title={`${l.database}.${l.table}`}>
+                      {displayLabel}
+                    </span>
                     <span className="text-[10px] text-[#585864] ml-1 shrink-0">
                       {compactRowCount(l.physical?.total_rows)}
                     </span>
@@ -265,19 +294,22 @@ export const App: React.FC = () => {
             className="w-full px-2.5 py-1.5 rounded bg-[#141418] hover:bg-[#1b1b21] border border-[#24242c] flex items-center justify-between text-[11.5px] text-[#c8c8d0] transition cursor-pointer"
           >
             <span className="inline-flex items-center gap-1.5">
-              <Radio className={`w-3.5 h-3.5 text-[#34d399] ${emittingOTLP ? 'animate-ping' : ''}`} />
+              <Radio
+                className={`w-3.5 h-3.5 text-[#34d399] ${emittingOTLP ? 'animate-ping' : ''}`}
+              />
               {emittingOTLP ? 'Ingesting...' : 'Send OTLP Pulse'}
             </span>
             <span className="text-[10px] font-mono text-[#666672]">:4318</span>
           </button>
 
           {/* Governance Persona Selector */}
-          <div className="pt-1">
+          <div data-testid="governance-selector" className="pt-1">
             <SelectMenu
               compact
               value={governance.id}
               onChange={(id) => {
-                const prof = GOVERNANCE_PROFILES.find((p) => p.id === id) || GOVERNANCE_PROFILES[0];
+                const prof =
+                  GOVERNANCE_PROFILES.find((p) => p.id === id) || GOVERNANCE_PROFILES[0];
                 setGovernance(prof);
                 showToast(`Persona: ${prof.label}`);
               }}
@@ -288,7 +320,7 @@ export const App: React.FC = () => {
                   }`}
                 />
               }
-              widthClass="w-72"
+              widthClass="w-80"
               options={GOVERNANCE_PROFILES.map((p) => ({
                 value: p.id,
                 label: p.shortLabel,
@@ -307,7 +339,8 @@ export const App: React.FC = () => {
                   className="w-1.5 h-1.5 rounded-full shrink-0"
                   style={{ backgroundColor: primaryConn.connected ? '#34d399' : '#ef6461' }}
                 />
-                ClickHouse {primaryConn.capabilities?.server_version?.split('.').slice(0, 2).join('.') || ''}
+                ClickHouse{' '}
+                {primaryConn.capabilities?.server_version?.split('.').slice(0, 2).join('.') || ''}
               </span>
               <span>{primaryConn.protocol}</span>
             </div>
@@ -345,6 +378,7 @@ export const App: React.FC = () => {
           <TracesView
             selectedTraceId={selectedTraceId}
             onSelectTraceId={setSelectedTraceId}
+            governance={governance}
             onToast={showToast}
           />
         )}
@@ -354,6 +388,7 @@ export const App: React.FC = () => {
             lenses={lenses}
             initialLensId={bubbleUpSeed.lensId || activeLensId}
             initialPredicate={bubbleUpSeed.predicate}
+            governance={governance}
             onInvestigateInExplorer={(lid, q) => {
               setActiveLensId(lid);
               setExplorerPatch({ lensId: lid, query: q, nonce: Date.now() });
@@ -404,7 +439,7 @@ export const App: React.FC = () => {
       <FieldGuideDrawer
         open={guideOpen}
         onClose={() => setGuideOpen(false)}
-        ledgerLensId={ledgerLens?.id || activeLensId}
+        ledgerLensId={primaryLens?.id || activeLensId}
         onRunExplorerQuery={(lid, q) => {
           setActiveLensId(lid);
           setExplorerPatch({ lensId: lid, query: q, nonce: Date.now() });

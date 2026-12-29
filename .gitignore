@@ -17,3 +17,10 @@ ui/node_modules/
 *.tsbuildinfo
 .idea/
 .vscode/
+
+# Test & harness output
+test-results/
+ui/test-results/
+ui/playwright-report/
+harness/.seed_manifest.json
+__pycache__/

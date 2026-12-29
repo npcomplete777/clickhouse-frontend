@@ -187,6 +187,23 @@ export interface ExecutionEvent {
   error?: string;
 }
 
+export interface ArrowWireProgress {
+  wireBytes: number;
+  chunks: number;
+  preflight?: PreflightReport | null;
+}
+
+export interface ArrowWireMetrics {
+  wireBytes: number;
+  chunks: number;
+  decodeMs: number;
+  totalElapsedMs: number;
+  rowCount: number;
+  rowsPerSec: number;
+  viaWorker: boolean;
+  preflight?: PreflightReport | null;
+}
+
 export interface HistogramRow {
   bucket_ts: string;
   series_group: string;
@@ -263,6 +280,7 @@ export interface TraceDetail {
   trace_id: string;
   spans: Record<string, unknown>[];
   correlated_logs: Record<string, unknown>[];
+  genai_runs?: Record<string, unknown>[];
   business_events: Record<string, unknown>[];
 }
 
@@ -287,11 +305,44 @@ export interface BubbleUpDimensionDiff {
 
 export interface BubbleUpResult {
   anomaly_predicate: string;
+  spike_start?: string;
+  spike_end?: string;
   anomaly_rows: number;
   baseline_rows: number;
   elapsed_ms: number;
   executed_sql: string;
   dimensions: BubbleUpDimensionDiff[];
+}
+
+export interface PKMissEntry {
+  table: string;
+  sorting_key: string;
+  missing_prefix_col: string;
+  execution_count: number;
+  wasted_read_bytes: number;
+  wasted_read_rows: number;
+  read_to_result_ratio: number;
+  waste_severity_pct: number;
+  sample_query: string;
+}
+
+export interface DDLRecommendation {
+  id: string;
+  target_table: string;
+  kind: string;
+  title: string;
+  rationale: string;
+  estimated_savings: string;
+  ddl: string;
+  explain_validated?: boolean;
+  validation_summary?: string;
+}
+
+export interface VerifiedDDLRecommendation extends DDLRecommendation {
+  explain_validated?: boolean;
+  validation_summary?: string;
+  before_bytes?: number;
+  after_bytes?: number;
 }
 
 export interface FinOpsSnapshot {
@@ -353,15 +404,9 @@ export interface FinOpsSnapshot {
     efficiency_grade: string;
     query_preview: string;
   }[];
-  recommendations: {
-    id: string;
-    target_table: string;
-    kind: string;
-    title: string;
-    rationale: string;
-    estimated_savings: string;
-    ddl: string;
-  }[];
+  pk_miss_heatmap?: PKMissEntry[];
+  verified_recommendations?: VerifiedDDLRecommendation[];
+  recommendations: DDLRecommendation[];
 }
 
 export interface AuditEntry {
@@ -403,6 +448,17 @@ export const GOVERNANCE_PROFILES: SimGovernanceProfile[] = [
     shortLabel: 'root · unrestricted',
     simEnterprise: false,
     headers: {},
+  },
+  {
+    id: 'ee-acme-analyst',
+    label: 'Enterprise RBAC: Acme Corp Analyst (tenant_id=acme-corp, PII Email Masked)',
+    shortLabel: 'EE: Acme Analyst (Masked)',
+    simEnterprise: true,
+    headers: {
+      'X-Granule-Sim-Tenant': 'acme-corp',
+      'X-Granule-Sim-Role': 'tenant_analyst',
+      'X-Granule-Sim-Team': 'checkout-analytics',
+    },
   },
   {
     id: 'ee-principal-tier',

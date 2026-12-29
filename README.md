@@ -41,7 +41,16 @@ Results stream from ClickHouse through Go's `apache/arrow-go/v18` IPC encoder (`
 - **Log & SQL Signature Clustering (`internal/patterns`)**: Single-pass ClickHouse SIMD RE2 normalization (`<hex>`, `<sha>`, `<id>`, `<ip>`, `<num>`) with 12-bucket sparklines and 1-click static anchor filtering across log bodies and `system.query_log`.
 - **Zero-Collector Service Map & Critical-Path Flamegraphs (`internal/topology`)**: Infers live parent-child service & GenAI agent call graphs directly from ClickHouse span tables with zero OTel service-graph collector processors, alongside exclusive self-time waterfall hotspots and top-down icicle flamegraphs.
 - **Cohort Diff / BubbleUp (`internal/bubbleup`)**: Introspects `JSONAllPaths()` and `mapKeys()` to run a single vectorized `UNION ALL` comparison between an anomalous slice and baseline traffic in <35 ms.
-- **Built-in MCP Server (`granule mcp`, `internal/mcpserver`)**: Exposes 7 cost-bounded, primary-key-aware tools (`list_datasets`, `preflight_query`, `execute_piped_query`, `analyze_anomaly_diff`, `inspect_finops_health`, `cluster_log_patterns`, `get_service_topology`) over `stdio` and HTTP so coding and SRE agents never fire unguarded full-table scans.
+- **Built-in MCP Server (`granule mcp`, `internal/mcpserver`)**: Exposes 9 cost-bounded, primary-key-aware tools (`list_datasets`, `inspect_table_keys`, `preflight_query`, `execute_piped_query`, `correlate_trace_and_business`, `analyze_anomaly_diff`, `cluster_log_patterns`, `get_service_topology`, `inspect_finops_health`) over `stdio` and HTTP. Every call goes through the same guardrail and policy plugins as the UI, so agents get identical RBAC, PII masking, and cost limits.
+
+### 6. Built-in OTLP Receiver (`internal/otlp`)
+`granule dev` listens on `:4317` (OTLP/gRPC) and `:4318` (OTLP/HTTP, protobuf or JSON, gzip) and writes traces, logs, and metrics straight into ClickHouse. `granule demo-traffic` generates correlated multi-service traffic (with periodic `stripe-eu-fallback` 502s) so a fresh install lights up in seconds.
+
+### 7. Open-Core Enterprise Plugins (`ee/`)
+`granule-ee` wires these in through `pkg/plugin` interfaces; nothing under `internal/` imports `ee/`.
+- **`ee/rbac`**: A ClickHouse SQL tokenizer and recursive rewriter that wraps every physical table reference (CTEs, subqueries, `UNION`, `JOIN`, `EXISTS`, scalar subqueries) in a governed view with a mandatory `tenant_id` predicate and masked PII columns. Blocks `system.*`, `url()`, `file()`, `remote()`, `merge()`, and multi-statement input for tenant principals. Verified by a 20-case adversarial suite executed against live ClickHouse.
+- **`ee/quotas`**: Per-role/per-team mark and byte circuit breaker driven by the `EXPLAIN` preflight, returning the exact leading sorting-key column needed to unblock.
+- **`ee/finops`**: A primary-key miss heatmap built from `system.query_log` × `system.tables`, plus projection and `AggregatingMergeTree` MV DDL that is only offered after ClickHouse successfully plans it via `EXPLAIN`.
 
 ---
 
@@ -70,7 +79,15 @@ Open **`http://127.0.0.1:8080`** (press **`⌘K`** for the command palette, or *
   --clickhouse-addr "clickhouse://readonly_user:secret@ch-prod.internal:9000/telemetry" \
   --listen 0.0.0.0:8080
 ```
-In `serve` mode, connections enforce `readonly = 2`, per-query byte caps (`max_bytes_to_read`), and AES-256-GCM credential encryption at rest in SQLite.
+In `serve` mode, connections enforce `readonly = 2`, per-query byte caps (`max_bytes_to_read`), and AES-256-GCM credential encryption at rest in SQLite (or Postgres via `--postgres-dsn` for stateless multi-replica deployments).
+
+### Multi-Schema Harness & Full Verification
+The repo ships a deterministic 1M-row dataset across four schemas — `otel.traces` (450k), `otel.logs` (250k), `genai.agent_runs` (100k), and a non-OTel brownfield `commerce.orders_wide` (200k, with PII) — plus an injected 15-minute `stripe-eu-fallback` outage and 40 workload queries (12 deliberately off-key) for the FinOps views.
+```bash
+make infra seed       # ClickHouse :18123/:19000 + Postgres :15432, then seed
+make verify           # Go -race (live), UI tests, 3 binaries, Playwright E2E, benchmark
+```
+`make verify` sets `GRANULE_REQUIRE_LIVE=1`, so a live-infra test that would otherwise skip fails instead. Measured results land in [`ARTIFACTS/BENCHMARK_REPORT.md`](ARTIFACTS/BENCHMARK_REPORT.md).
 
 ### Guarded MCP Server for Agents (`granule mcp`)
 ```bash
@@ -83,27 +100,32 @@ In `serve` mode, connections enforce `readonly = 2`, per-query byte caps (`max_b
 
 ```text
 cmd/
-  granule/          OSS single-binary entrypoint (dev, serve, seed, mcp)
-  granule-ee/       Enterprise entrypoint wiring AST row-level RBAC & masking
+  granule/          OSS single-binary entrypoint (dev, serve, seed, mcp, demo-traffic)
+  granule-ee/       Enterprise entrypoint wiring ee/rbac + ee/quotas + ee/finops via pkg/plugin
 pkg/
   semantic/         Portable DatasetLens YAML/JSON schema contract
-  plugin/           Open-core ASTPolicyMutator & AuthProvider hooks
+  plugin/           Open-core hooks: ASTPolicyMutator, SQLPolicyRewriter, PreflightQuotaChecker, AuthProvider
 internal/
   catalog/          system.tables & system.columns sorting-key introspector
-  controlstore/     SQLite metadata store with AES-256-GCM secret encryption
-  storage/          StorageProvider interface, clickhouse-go/v2 pool & Arrow IPC encoder
+  controlstore/     Metadata store (pure-Go SQLite or pgx Postgres) with AES-256-GCM secrets
+  storage/          StorageProvider, clickhouse-go/v2 pool, HTTP ArrowStream passthrough, chDB (!nochdb)
   semantic/presets/ Heuristic & OTel/GenAI/query_log lens auto-detectors
-  ql/               Recursive-descent Piped QL parser, formatter & PREWHERE SQL compiler
+  ql/               Piped QL parser/formatter & PREWHERE compiler (where, search, join, extend, summarize...)
   guardrail/        EXPLAIN indexes=1 analyzer, mark pruning estimator & circuit breaker
-  bubbleup/         Vectorized ClickHouse differential root-cause correlation
+  bubbleup/         Single-scan GROUPING SETS spike/cohort diff (brush-to-diff)
   patterns/         In-database RE2 log & SQL signature clustering with sparklines
   topology/         Zero-collector service & GenAI agent call-graph inference
   finops/           system.parts profiler, live cluster vitals & Projection/MV DDL generator
-  otlp/             Lightweight OTLP/HTTP JSON receiver (/v1/logs, /v1/traces)
+  otlp/             OTLP gRPC (:4317) + HTTP (:4318) receiver and demo-traffic generator
   mcpserver/        Model Context Protocol server (github.com/modelcontextprotocol/go-sdk)
   seed/             Meridian Grid production incident dataset generator (INC-409)
+  livetest/         Skip-or-fail gate for tests that need live ClickHouse/Postgres
   server/           Chi HTTP router, Arrow stream framing, SSE progress & embedded SPA
 ee/
-  rbac/             Row-level tenant predicate injection & financial/PII column redaction
-ui/                 React 19 + TypeScript + Apache Arrow + uPlot Graphite Workbench
+  rbac/             SQL tokenizer + recursive AST rewriter: tenant isolation & PII masking
+  quotas/           Mark/byte circuit breaker and composite EE policy
+  finops/           PK-miss heatmap and EXPLAIN-verified projection/MV recommendations
+harness/            Deterministic 1M-row, 4-schema seed + ClickHouse config
+scripts/            verify_all.sh (full live pipeline) and bench.mjs (benchmark report)
+ui/                 React 19 + TypeScript + Apache Arrow (WebWorker) + Canvas grid + uPlot; Playwright in ui/e2e
 ```

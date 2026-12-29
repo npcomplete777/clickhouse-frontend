@@ -16,7 +16,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
-	"github.com/npcomplete777/clickhouse-frontend/ee/rbac"
 	"github.com/npcomplete777/clickhouse-frontend/internal/bubbleup"
 	"github.com/npcomplete777/clickhouse-frontend/internal/catalog"
 	"github.com/npcomplete777/clickhouse-frontend/internal/controlstore"
@@ -34,16 +33,22 @@ import (
 	"github.com/npcomplete777/clickhouse-frontend/pkg/semantic"
 )
 
+// FinOpsEnhancerFunc is an optional plugin hook wired by commercial builds (ee/finops)
+// to enrich cluster snapshots with PK-Miss Heatmaps and EXPLAIN-verified MV/Projection DDLs.
+type FinOpsEnhancerFunc func(ctx context.Context, conn storage.EngineConn, dbFilter string) (snap *finops.Snapshot, pkMissHeatmap any, verifiedRecs any, err error)
+
 // Config wires together all storage providers, governance plugins, and embedded UI assets.
 type Config struct {
-	Edition        string // "oss" or "ee"
-	Version        string
-	Store          controlstore.ControlStore
-	Providers      map[storage.DeploymentMode]storage.StorageProvider
-	PolicyMutator  plugin.ASTPolicyMutator
-	AuthProvider   plugin.AuthProvider
-	EmbeddedUI     fs.FS
-	DefaultConnID  string
+	Edition          string // "oss" or "ee"
+	Version          string
+	Store            controlstore.ControlStore
+	Providers        map[storage.DeploymentMode]storage.StorageProvider
+	PolicyMutator    plugin.ASTPolicyMutator
+	SimPolicyMutator plugin.ASTPolicyMutator
+	FinOpsEnhancer   FinOpsEnhancerFunc
+	AuthProvider     plugin.AuthProvider
+	EmbeddedUI       fs.FS
+	DefaultConnID    string
 }
 
 // Server is Granule's stateless HTTP/2, Arrow IPC streaming, SSE telemetry, OTLP, and MCP control plane.
@@ -52,7 +57,8 @@ type Server struct {
 	startedAt time.Time
 	catalog   *catalog.Service
 	guardrail *guardrail.Engine
-	simEE     *guardrail.Engine // Allows live previewing Enterprise RBAC policies from the Governance tab
+	simEE     *guardrail.Engine
+	simPolicy plugin.ASTPolicyMutator
 	mcp       *mcpserver.Service
 	otlp      *otlp.Receiver
 
@@ -80,7 +86,11 @@ func New(cfg Config) *Server {
 
 	cat := catalog.NewService()
 	gr := guardrail.NewEngine(cfg.PolicyMutator)
-	simEE := guardrail.NewEngine(rbac.NewMutator())
+	simPol := cfg.SimPolicyMutator
+	if simPol == nil {
+		simPol = cfg.PolicyMutator
+	}
+	simEE := guardrail.NewEngine(simPol)
 
 	s := &Server{
 		cfg:         cfg,
@@ -88,18 +98,75 @@ func New(cfg Config) *Server {
 		catalog:     cat,
 		guardrail:   gr,
 		simEE:       simEE,
+		simPolicy:   simPol,
 		conns:       make(map[string]storage.EngineConn),
 		subscribers: make(map[string][]chan storage.ExecutionEvent),
 		lastEvents:  make(map[string]storage.ExecutionEvent),
 	}
 
-	s.mcp = mcpserver.NewService(cfg.Store, cat, gr, s.GetEngineConn)
+	s.mcp = mcpserver.NewService(cfg.Store, cat, gr, cfg.PolicyMutator, s.GetEngineConn)
 	s.otlp = otlp.NewReceiver(s.resolveWritableConn)
 	return s
 }
 
 func (s *Server) MCPService() *mcpserver.Service {
 	return s.mcp
+}
+
+func (s *Server) OTLPReceiver() *otlp.Receiver {
+	return s.otlp
+}
+
+// EnsureAutoLenses introspects all non-system user databases + system.query_log on connID
+// and registers zero-copy DatasetLenses for any physical tables not yet mapped in ControlStore.
+func (s *Server) EnsureAutoLenses(ctx context.Context, connID string) (int, error) {
+	conn, _, err := s.GetEngineConn(ctx, connID)
+	if err != nil {
+		return 0, err
+	}
+	existing, _ := s.cfg.Store.ListLenses(ctx, connID)
+	byTable := make(map[string]bool, len(existing))
+	for _, l := range existing {
+		byTable[l.Database+"."+l.Table] = true
+	}
+
+	tables, err := conn.IntrospectCatalog(ctx, "")
+	if err != nil {
+		return 0, err
+	}
+	if sysTables, sErr := conn.IntrospectCatalog(ctx, "system"); sErr == nil {
+		for _, st := range sysTables {
+			if st.Name == "query_log" {
+				tables = append(tables, st)
+				break
+			}
+		}
+	}
+
+	created := 0
+	for _, tbl := range tables {
+		if strings.HasSuffix(tbl.Name, "_mv") {
+			continue
+		}
+		if byTable[tbl.Database+"."+tbl.Name] {
+			continue
+		}
+		lens := presets.DetectLens(connID, tbl)
+		if err := s.cfg.Store.UpsertLens(ctx, lens); err == nil {
+			created++
+		}
+	}
+	return created, nil
+}
+
+func (s *Server) activePolicyForRequest(r *http.Request, simFlag bool) plugin.ASTPolicyMutator {
+	if simFlag ||
+		r.Header.Get("X-Granule-Sim-Role") != "" ||
+		r.Header.Get("X-Granule-Sim-Tier") != "" ||
+		r.Header.Get("X-Granule-Sim-Tenant") != "" {
+		return s.simPolicy
+	}
+	return s.cfg.PolicyMutator
 }
 
 func (s *Server) GetEngineConn(ctx context.Context, connID string) (storage.EngineConn, *storage.ConnectionConfig, error) {
@@ -174,9 +241,10 @@ func (s *Server) Router() http.Handler {
 	r.Use(middleware.Recoverer)
 	r.Use(corsMiddleware)
 
-	// Built-in standard OTLP/HTTP JSON receiver routes (:8080/v1/logs, :8080/v1/traces)
+	// Built-in standard OTLP/HTTP receiver routes (:8080/v1/logs, /v1/traces, /v1/metrics)
 	r.Post("/v1/logs", s.otlp.HandleLogsHTTP)
 	r.Post("/v1/traces", s.otlp.HandleTracesHTTP)
+	r.Post("/v1/metrics", s.otlp.HandleMetricsHTTP)
 
 	r.Route("/api/v1", func(api chi.Router) {
 		api.Get("/health", s.handleHealth)
@@ -210,6 +278,7 @@ func (s *Server) Router() http.Handler {
 		api.Post("/query/preflight", s.handleQueryPreflight)
 		api.Post("/query/mutate", s.handleQueryMutate)
 		api.Post("/query/execute", s.handleQueryExecuteArrow)
+		api.Post("/query/arrow", s.handleQueryExecuteArrow)
 		api.Post("/query/histogram", s.handleQueryHistogram)
 		api.Post("/query/patterns", s.handleQueryPatterns)
 		api.Get("/query/{query_id}/events", s.handleQueryEventsSSE)
@@ -717,7 +786,10 @@ func (s *Server) resolveQueryContext(ctx context.Context, r *http.Request, qreq 
 	}
 
 	grEngine := s.guardrail
-	if qreq.SimEnterprise || r.Header.Get("X-Granule-Sim-Role") != "" || r.Header.Get("X-Granule-Sim-Tier") != "" {
+	if qreq.SimEnterprise ||
+		r.Header.Get("X-Granule-Sim-Role") != "" ||
+		r.Header.Get("X-Granule-Sim-Tier") != "" ||
+		r.Header.Get("X-Granule-Sim-Tenant") != "" {
 		grEngine = s.simEE
 	}
 
@@ -789,7 +861,9 @@ func (s *Server) handleQueryExecuteArrow(w http.ResponseWriter, r *http.Request)
 		execReq.QueryID = qreq.QueryID
 	}
 
-	if report.Risk == guardrail.RiskBlocked && (!qreq.AllowOverride || s.cfg.Edition == "ee") {
+	// Cost blocks may be overridden in OSS; authorization blocks (read-only, RBAC) never can.
+	overrideAllowed := qreq.AllowOverride && s.cfg.Edition != "ee" && !report.IsAuthorizationBlock()
+	if report.Risk == guardrail.RiskBlocked && !overrideAllowed {
 		_ = s.cfg.Store.RecordAudit(r.Context(), controlstore.AuditEntry{
 			QueryID:        execReq.QueryID,
 			ConnectionID:   cfg.ID,
@@ -803,9 +877,18 @@ func (s *Server) handleQueryExecuteArrow(w http.ResponseWriter, r *http.Request)
 			EstimatedBytes: report.EstimatedBytesToRead,
 			Status:         "blocked",
 		})
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
-			"error":     "Query blocked by Granule cost guardrail",
-			"preflight": report,
+		status := http.StatusUnprocessableEntity
+		if report.IsAuthorizationBlock() {
+			status = http.StatusForbidden
+		}
+		msg := report.BlockReason
+		if msg == "" {
+			msg = "Query blocked by Granule guardrail"
+		}
+		writeJSON(w, status, map[string]any{
+			"error":      msg,
+			"block_kind": report.BlockKind,
+			"preflight":  report,
 		})
 		return
 	}
@@ -843,7 +926,15 @@ func (s *Server) handleQueryExecuteArrow(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("X-Granule-Risk", string(report.Risk))
 	w.Header().Set("X-Granule-Est-Bytes", strconv.FormatUint(report.EstimatedBytesToRead, 10))
 	w.Header().Set("X-Granule-Granules", fmt.Sprintf("%d/%d", report.SelectedGranules, report.TotalGranules))
-	w.Header().Set("Access-Control-Expose-Headers", "X-Granule-Query-Id, X-Granule-Risk, X-Granule-Est-Bytes, X-Granule-Granules")
+	if preBytes, mErr := json.Marshal(report); mErr == nil {
+		preStr := string(preBytes)
+		w.Header().Set("X-Granule-Preflight-Json", preStr)
+		w.Header().Set("X-ChStudio-Preflight-Json", preStr)
+	}
+	w.Header().Set(
+		"Access-Control-Expose-Headers",
+		"X-Granule-Query-Id, X-Granule-Risk, X-Granule-Est-Bytes, X-Granule-Granules, X-Granule-Preflight-Json, X-ChStudio-Preflight-Json",
+	)
 	w.WriteHeader(http.StatusOK)
 
 	_, copyErr := io.Copy(w, arrowReader)
@@ -894,6 +985,15 @@ func (s *Server) handleQueryHistogram(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if report.Risk == guardrail.RiskBlocked {
+		status := http.StatusUnprocessableEntity
+		if report.IsAuthorizationBlock() {
+			status = http.StatusForbidden
+		}
+		writeJSON(w, status, map[string]any{"error": report.BlockReason, "block_kind": report.BlockKind, "rows": []any{}})
+		return
+	}
+
 	if report.HistogramSQL == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"buckets": []any{}, "series": []string{}})
 		return
@@ -932,10 +1032,7 @@ func (s *Server) handleQueryPatterns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	polMutator := s.cfg.PolicyMutator
-	if qreq.SimEnterprise || r.Header.Get("X-Granule-Sim-Role") != "" || r.Header.Get("X-Granule-Sim-Tier") != "" {
-		polMutator = rbac.NewMutator()
-	}
+	polMutator := s.activePolicyForRequest(r, qreq.SimEnterprise)
 	pol, err := polMutator.EvaluatePolicy(r.Context(), principal, lens.ID, lens.Database, lens.Table)
 	if err != nil {
 		writeErr(w, http.StatusForbidden, err)
@@ -1175,6 +1272,8 @@ func (s *Server) handleListTraces(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetTraceDetail(w http.ResponseWriter, r *http.Request) {
 	traceID := strings.ReplaceAll(chi.URLParam(r, "trace_id"), "'", "")
+	principal, _ := s.cfg.AuthProvider.Authenticate(r)
+	polMutator := s.activePolicyForRequest(r, false)
 
 	traceLens, conn, err := s.findLensByCapabilities(r.Context(), "trace_waterfall")
 	if err != nil {
@@ -1182,11 +1281,58 @@ func (s *Server) handleGetTraceDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fullTraceTbl := fmt.Sprintf("`%s`.`%s`", traceLens.Database, traceLens.Table)
-	spansSQL := fmt.Sprintf(
-		"SELECT * FROM %s WHERE `%s` = '%s' ORDER BY `%s` ASC LIMIT 1000",
-		fullTraceTbl, traceLens.Fields.TraceID, traceID, traceLens.Fields.Timestamp,
-	)
+	buildGovernedSelect := func(l semantic.DatasetLens, phys *storage.TablePhysicalMeta, orderCol string, limit int) string {
+		pol, _ := polMutator.EvaluatePolicy(r.Context(), principal, l.ID, l.Database, l.Table)
+		redacted := make(map[string]bool, len(pol.RedactedColumns))
+		for _, rc := range pol.RedactedColumns {
+			redacted[strings.ToLower(rc)] = true
+		}
+
+		projCols := "*"
+		if phys != nil && len(phys.Columns) > 0 {
+			var cols []string
+			for _, c := range phys.Columns {
+				if redacted[strings.ToLower(c.Name)] {
+					if strings.Contains(strings.ToLower(c.Name), "email") {
+						cols = append(cols, fmt.Sprintf("'[REDACTED_EMAIL]' AS `%s`", c.Name))
+					} else {
+						cols = append(cols, fmt.Sprintf("'[REDACTED]' AS `%s`", c.Name))
+					}
+				} else if c.IsJSON {
+					cols = append(cols, fmt.Sprintf("toJSONString(`%s`) AS `%s`", c.Name, c.Name))
+				} else {
+					cols = append(cols, fmt.Sprintf("`%s`", c.Name))
+				}
+			}
+			projCols = strings.Join(cols, ", ")
+		}
+
+		wherePreds := []string{fmt.Sprintf("`%s` = '%s'", l.Fields.TraceID, traceID)}
+		for _, mp := range pol.MandatoryPredicates {
+			col := fmt.Sprintf("`%s`", strings.ReplaceAll(mp.Field, "`", ""))
+			if mp.Operator == "in" && len(mp.Values) > 0 {
+				var vs []string
+				for _, v := range mp.Values {
+					vs = append(vs, "'"+strings.ReplaceAll(v, "'", "\\'")+"'")
+				}
+				wherePreds = append(wherePreds, fmt.Sprintf("%s IN (%s)", col, strings.Join(vs, ", ")))
+			} else {
+				wherePreds = append(wherePreds, fmt.Sprintf("%s = '%s'", col, strings.ReplaceAll(mp.Value, "'", "\\'")))
+			}
+		}
+
+		orderClause := ""
+		if orderCol != "" {
+			orderClause = fmt.Sprintf(" ORDER BY `%s` ASC", orderCol)
+		}
+		return fmt.Sprintf(
+			"SELECT %s FROM `%s`.`%s` WHERE %s%s LIMIT %d",
+			projCols, l.Database, l.Table, strings.Join(wherePreds, " AND "), orderClause, limit,
+		)
+	}
+
+	tracePhys, _ := s.catalog.GetTable(r.Context(), traceLens.ConnectionID, conn, traceLens.Database, traceLens.Table)
+	spansSQL := buildGovernedSelect(*traceLens, tracePhys, traceLens.Fields.Timestamp, 1000)
 	spans, _, err := conn.QueryJSONRows(r.Context(), storage.QueryExecutionRequest{
 		SQL:    spansSQL,
 		Limits: storage.DefaultExecutionLimits(true),
@@ -1195,14 +1341,14 @@ func (s *Server) handleGetTraceDetail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-
 	if spans == nil {
 		spans = make([]map[string]any, 0)
 	}
 
-	// Cross-correlate logs & brownfield wide-event business tables sharing this TraceID!
+	// Cross-correlate logs, GenAI agent runs, & brownfield wide-event business tables sharing this TraceID / cart_trace_id!
 	allLenses, _ := s.cfg.Store.ListLenses(r.Context(), traceLens.ConnectionID)
 	correlatedLogs := make([]map[string]any, 0)
+	genaiRuns := make([]map[string]any, 0)
 	correlatedBusinessEvents := make([]map[string]any, 0)
 
 	for _, l := range allLenses {
@@ -1210,25 +1356,7 @@ func (s *Server) handleGetTraceDetail(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		phys, _ := s.catalog.GetTable(r.Context(), l.ConnectionID, conn, l.Database, l.Table)
-		projCols := "*"
-		if phys != nil {
-			var cols []string
-			for _, c := range phys.Columns {
-				if c.IsJSON {
-					cols = append(cols, fmt.Sprintf("toJSONString(`%s`) AS `%s`", c.Name, c.Name))
-				} else {
-					cols = append(cols, fmt.Sprintf("`%s`", c.Name))
-				}
-			}
-			if len(cols) > 0 {
-				projCols = strings.Join(cols, ", ")
-			}
-		}
-
-		corrSQL := fmt.Sprintf(
-			"SELECT %s FROM `%s`.`%s` WHERE `%s` = '%s' LIMIT 100",
-			projCols, l.Database, l.Table, l.Fields.TraceID, traceID,
-		)
+		corrSQL := buildGovernedSelect(l, phys, l.Fields.Timestamp, 100)
 		rows, _, err := conn.QueryJSONRows(r.Context(), storage.QueryExecutionRequest{
 			SQL:    corrSQL,
 			Limits: storage.DefaultExecutionLimits(true),
@@ -1236,9 +1364,16 @@ func (s *Server) handleGetTraceDetail(w http.ResponseWriter, r *http.Request) {
 		if err != nil || len(rows) == 0 {
 			continue
 		}
-		if l.Kind == semantic.SignalLogs {
+		switch l.Kind {
+		case semantic.SignalLogs:
 			correlatedLogs = append(correlatedLogs, rows...)
-		} else {
+		case semantic.SignalAITraces:
+			for _, row := range rows {
+				row["_dataset_name"] = l.Name
+				row["_dataset_id"] = l.ID
+				genaiRuns = append(genaiRuns, row)
+			}
+		default:
 			for _, row := range rows {
 				row["_dataset_name"] = l.Name
 				row["_dataset_id"] = l.ID
@@ -1251,6 +1386,7 @@ func (s *Server) handleGetTraceDetail(w http.ResponseWriter, r *http.Request) {
 		"trace_id":        traceID,
 		"spans":           spans,
 		"correlated_logs": correlatedLogs,
+		"genai_runs":      genaiRuns,
 		"business_events": correlatedBusinessEvents,
 	})
 }
@@ -1259,14 +1395,18 @@ func (s *Server) handleBubbleUp(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		DatasetID        string `json:"dataset_id"`
 		AnomalyPredicate string `json:"anomaly_predicate"`
+		SpikeStart       string `json:"spike_start,omitempty"`
+		SpikeEnd         string `json:"spike_end,omitempty"`
 		Lookback         string `json:"lookback,omitempty"`
 		StartTime        string `json:"start_time,omitempty"`
 		EndTime          string `json:"end_time,omitempty"`
+		SimEnterprise    bool   `json:"sim_enterprise,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	principal, _ := s.cfg.AuthProvider.Authenticate(r)
 	lens, err := s.cfg.Store.GetLens(r.Context(), req.DatasetID)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err)
@@ -1282,10 +1422,37 @@ func (s *Server) handleBubbleUp(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
+
+	polMutator := s.activePolicyForRequest(r, req.SimEnterprise)
+	pol, err := polMutator.EvaluatePolicy(r.Context(), principal, lens.ID, lens.Database, lens.Table)
+	if err != nil {
+		writeErr(w, http.StatusForbidden, err)
+		return
+	}
+
 	start, end := parseTimeWindow(req.StartTime, req.EndTime, req.Lookback)
+	var spikeStart, spikeEnd time.Time
+	if req.SpikeStart != "" {
+		if t, pErr := time.Parse(time.RFC3339, req.SpikeStart); pErr == nil {
+			spikeStart = t.UTC()
+		} else if t2, pErr2 := time.Parse(time.RFC3339Nano, req.SpikeStart); pErr2 == nil {
+			spikeStart = t2.UTC()
+		}
+	}
+	if req.SpikeEnd != "" {
+		if t, pErr := time.Parse(time.RFC3339, req.SpikeEnd); pErr == nil {
+			spikeEnd = t.UTC()
+		} else if t2, pErr2 := time.Parse(time.RFC3339Nano, req.SpikeEnd); pErr2 == nil {
+			spikeEnd = t2.UTC()
+		}
+	}
+
 	res, err := bubbleup.Analyze(r.Context(), conn, lens, phys, bubbleup.Request{
 		DatasetID:        req.DatasetID,
 		AnomalyPredicate: req.AnomalyPredicate,
+		SpikeStart:       spikeStart,
+		SpikeEnd:         spikeEnd,
+		Policy:           pol,
 		StartTime:        start,
 		EndTime:          end,
 	})
@@ -1299,23 +1466,51 @@ func (s *Server) handleBubbleUp(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleFinOpsSnapshot(w http.ResponseWriter, r *http.Request) {
 	connID := r.URL.Query().Get("connection_id")
 	dbFilter := r.URL.Query().Get("database")
-	conn, cfg, err := s.GetEngineConn(r.Context(), connID)
+	conn, _, err := s.GetEngineConn(r.Context(), connID)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
-	if dbFilter == "" && cfg != nil {
-		dbFilter = cfg.Database
+
+	var snap *finops.Snapshot
+	var pkMissHeatmap any
+	var verifiedRecs any
+
+	if s.cfg.FinOpsEnhancer != nil {
+		snap, pkMissHeatmap, verifiedRecs, err = s.cfg.FinOpsEnhancer(r.Context(), conn, dbFilter)
+	} else {
+		snap, err = finops.InspectCluster(r.Context(), conn, dbFilter)
 	}
-	snap, err := finops.InspectCluster(r.Context(), conn, dbFilter)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+
 	audits, _ := s.cfg.Store.ListAudit(r.Context(), 30)
+	if audits == nil {
+		audits = make([]controlstore.AuditEntry, 0)
+	}
+
+	// Merge optional PK-Miss Heatmap & EXPLAIN-validated DDL into the snapshot JSON object
+	var snapMap map[string]any
+	if rawSnap, mErr := json.Marshal(snap); mErr == nil {
+		_ = json.Unmarshal(rawSnap, &snapMap)
+	}
+	if snapMap == nil {
+		snapMap = map[string]any{}
+	}
+	if pkMissHeatmap != nil {
+		snapMap["pk_miss_heatmap"] = pkMissHeatmap
+	}
+	if verifiedRecs != nil {
+		snapMap["verified_recommendations"] = verifiedRecs
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"snapshot": snap,
-		"audits":   audits,
+		"snapshot":                 snapMap,
+		"pk_miss_heatmap":          pkMissHeatmap,
+		"verified_recommendations": verifiedRecs,
+		"audits":                   audits,
 	})
 }
 
@@ -1382,14 +1577,26 @@ func (s *Server) handleCallMCPTool(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"tool": req.Name, "result": res})
 }
 
+func traceLensPriority(l *semantic.DatasetLens) int {
+	if (l.Kind == semantic.SignalTraces || l.Kind == semantic.SignalAITraces) && l.Fields.ParentSpanID != "" {
+		return 3
+	}
+	if l.Kind == semantic.SignalTraces {
+		return 2
+	}
+	if l.Kind == semantic.SignalAITraces {
+		return 1
+	}
+	return 0
+}
+
 func (s *Server) findLensByCapabilities(ctx context.Context, requiredCap string) (*semantic.DatasetLens, storage.EngineConn, error) {
 	lenses, err := s.cfg.Store.ListLenses(ctx, "")
 	if err != nil {
 		return nil, nil, err
 	}
-	// Prefer ai_traces or traces kind first
 	sort.SliceStable(lenses, func(i, j int) bool {
-		return lenses[i].Kind == semantic.SignalAITraces || lenses[i].Kind == semantic.SignalTraces
+		return traceLensPriority(&lenses[i]) > traceLensPriority(&lenses[j])
 	})
 	for i := range lenses {
 		for _, capName := range lenses[i].Capabilities() {

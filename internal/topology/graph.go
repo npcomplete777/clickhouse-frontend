@@ -13,13 +13,13 @@ import (
 
 // ServiceNode summarizes span health and GenAI model presence for a single service in the call graph.
 type ServiceNode struct {
-	Service    string  `json:"service"`
-	Spans      uint64  `json:"spans"`
-	Errors     uint64  `json:"errors"`
-	ErrorPct   float64 `json:"error_pct"`
-	P95Ms      float64 `json:"p95_ms"`
-	AIModel    string  `json:"ai_model,omitempty"`
-	AITokens   uint64  `json:"ai_tokens,omitempty"`
+	Service  string  `json:"service"`
+	Spans    uint64  `json:"spans"`
+	Errors   uint64  `json:"errors"`
+	ErrorPct float64 `json:"error_pct"`
+	P95Ms    float64 `json:"p95_ms"`
+	AIModel  string  `json:"ai_model,omitempty"`
+	AITokens uint64  `json:"ai_tokens,omitempty"`
 }
 
 // ServiceEdge summarizes parent -> child RPC/tool calls inferred directly from ClickHouse spans.

@@ -1,4 +1,6 @@
 import {
+  ArrowWireMetrics,
+  ArrowWireProgress,
   AuditEntry,
   BubbleUpResult,
   ConnectionView,
@@ -19,6 +21,7 @@ import {
   TraceSummary,
 } from '../types/api';
 import { ArrowColumnStore } from './arrowClient';
+import { executeArrowViaWorker } from './arrowWorkerClient';
 
 async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -169,9 +172,14 @@ export const api = {
     gov?: SimGovernanceProfile,
     onProgress?: (ev: ExecutionEvent) => void,
     signal?: AbortSignal,
-  ): Promise<{ store: ArrowColumnStore; byteLength: number; elapsedMs: number }> => {
-    const t0 = performance.now();
-
+    onWireProgress?: (wp: ArrowWireProgress) => void,
+  ): Promise<{
+    store: ArrowColumnStore;
+    byteLength: number;
+    elapsedMs: number;
+    metrics: ArrowWireMetrics;
+    preflight: PreflightReport | null;
+  }> => {
     // Open SSE live progress listener for this deterministic query_id
     let es: EventSource | null = null;
     if (onProgress && typeof EventSource !== 'undefined') {
@@ -193,9 +201,9 @@ export const api = {
     }
 
     try {
-      const res = await fetch('/api/v1/query/execute', {
-        method: 'POST',
-        signal,
+      return await executeArrowViaWorker({
+        requestId: params.query_id,
+        endpoint: '/api/v1/query/arrow',
         headers: {
           'Content-Type': 'application/json',
           ...(gov?.headers || {}),
@@ -204,17 +212,9 @@ export const api = {
           ...params,
           sim_enterprise: gov?.simEnterprise || false,
         }),
+        onWireProgress,
+        signal,
       });
-
-      if (!res.ok) {
-        const errPayload = await res.json().catch(() => ({}));
-        throw new Error(errPayload.error || `Query execution failed (HTTP ${res.status})`);
-      }
-
-      const buf = await res.arrayBuffer();
-      const store = ArrowColumnStore.fromIPCBuffer(buf);
-      const elapsedMs = Math.round(performance.now() - t0);
-      return { store, byteLength: buf.byteLength, elapsedMs };
     } finally {
       es?.close();
     }
@@ -265,37 +265,62 @@ export const api = {
       }),
     }),
 
-  fetchTopology: (lookback = '6h') =>
-    fetchJSON<TopologyGraph>(`/api/v1/topology?lookback=${encodeURIComponent(lookback)}`),
+  fetchTopology: (lookback = '6h', gov?: SimGovernanceProfile) =>
+    fetchJSON<TopologyGraph>(`/api/v1/topology?lookback=${encodeURIComponent(lookback)}`, {
+      headers: gov?.headers,
+    }),
 
   killQuery: (queryId: string) =>
     fetchJSON<{ killed: string }>(`/api/v1/query/${encodeURIComponent(queryId)}`, {
       method: 'DELETE',
     }),
 
-  listTraces: (opts: { lookback?: string; service?: string; errors_only?: boolean; ai_only?: boolean }) =>
+  listTraces: (
+    opts: { lookback?: string; service?: string; errors_only?: boolean; ai_only?: boolean },
+    gov?: SimGovernanceProfile,
+  ) =>
     fetchJSON<{ lens_id: string; traces: TraceSummary[] }>(
       `/api/v1/traces?lookback=${encodeURIComponent(opts.lookback || '6h')}&service=${encodeURIComponent(opts.service || '')}&errors_only=${Boolean(opts.errors_only)}&ai_only=${Boolean(opts.ai_only)}`,
+      {
+        headers: gov?.headers,
+      },
     ),
 
-  getTraceDetail: (traceId: string) =>
-    fetchJSON<TraceDetail>(`/api/v1/traces/${encodeURIComponent(traceId)}`),
-
-  runBubbleUp: (params: {
-    dataset_id: string;
-    anomaly_predicate: string;
-    lookback?: string;
-    start_time?: string;
-    end_time?: string;
-  }) =>
-    fetchJSON<BubbleUpResult>('/api/v1/bubbleup', {
-      method: 'POST',
-      body: JSON.stringify(params),
+  getTraceDetail: (traceId: string, gov?: SimGovernanceProfile) =>
+    fetchJSON<TraceDetail>(`/api/v1/traces/${encodeURIComponent(traceId)}`, {
+      headers: gov?.headers,
     }),
 
-  getFinOpsSnapshot: (database = '') =>
+  runBubbleUp: (
+    params: {
+      dataset_id: string;
+      anomaly_predicate?: string;
+      spike_start?: string;
+      spike_end?: string;
+      lookback?: string;
+      start_time?: string;
+      end_time?: string;
+    },
+    gov?: SimGovernanceProfile,
+    signal?: AbortSignal,
+  ) =>
+    fetchJSON<BubbleUpResult>('/api/v1/bubbleup', {
+      method: 'POST',
+      headers: gov?.headers,
+      signal,
+      body: JSON.stringify({
+        ...params,
+        anomaly_predicate: params.anomaly_predicate ?? '',
+        sim_enterprise: gov?.simEnterprise || false,
+      }),
+    }),
+
+  getFinOpsSnapshot: (database = '', gov?: SimGovernanceProfile) =>
     fetchJSON<{ snapshot: FinOpsSnapshot; audits: AuditEntry[] }>(
       `/api/v1/finops/snapshot?database=${encodeURIComponent(database)}`,
+      {
+        headers: gov?.headers,
+      },
     ),
 
   emitOTLPBurst: () =>
