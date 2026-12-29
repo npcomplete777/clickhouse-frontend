@@ -14,6 +14,8 @@ import {
   DatasetLens,
   ExecutionEvent,
   HistogramRow,
+  LensTimeBounds,
+  PatternClusterResult,
   PreflightReport,
   QueryMode,
   SavedView,
@@ -30,6 +32,7 @@ import {
 } from '../lib/arrowClient';
 import { HistogramChart } from './HistogramChart';
 import { AggregationChart } from './AggregationChart';
+import { PatternsTable } from './PatternsTable';
 import { SelectMenu } from './ui/SelectMenu';
 import { GranuleTape } from './ui/GranuleTape';
 import { QueryEditor } from './ui/QueryEditor';
@@ -124,6 +127,10 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
   const [selectedRowIdx, setSelectedRowIdx] = useState<number | null>(null);
   const [scrollTop, setScrollTop] = useState<number>(0);
   const [showFacets, setShowFacets] = useState<boolean>(true);
+  const [surfaceView, setSurfaceView] = useState<'rows' | 'patterns'>('rows');
+  const [patternsResult, setPatternsResult] = useState<PatternClusterResult | null>(null);
+  const [loadingPatterns, setLoadingPatterns] = useState<boolean>(false);
+  const [emptyBounds, setEmptyBounds] = useState<LensTimeBounds | null>(null);
 
   const [addingFilter, setAddingFilter] = useState<boolean>(false);
   const [newFilterField, setNewFilterField] = useState<string>('');
@@ -314,6 +321,16 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
         setHistogramRows(histRes.rows || []);
         setScrollTop(0);
         if (gridViewportRef.current) gridViewportRef.current.scrollTop = 0;
+
+        // If 0 rows matched active window, probe table min/max timestamps so user can jump to historical data in 1 click
+        if (arrowRes.store.numRows === 0) {
+          api
+            .getLensTimeBounds(targetDatasetId)
+            .then((tb) => setEmptyBounds(tb.total_rows > 0 ? tb : null))
+            .catch(() => setEmptyBounds(null));
+        } else {
+          setEmptyBounds(null);
+        }
       } catch (err: unknown) {
         if (err instanceof Error && err.name === 'AbortError') return;
         setExecError(err instanceof Error ? err.message : String(err));
@@ -333,6 +350,32 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
     lastAutoRunRef.current = autoRunKey;
     executeQuery(queryText, queryMode, activeLens.id, lookback);
   }, [autoRunKey, queryText, queryMode, activeLens, lookback, executeQuery]);
+
+  // Fetch vectorized pattern signatures whenever user activates Patterns tab
+  useEffect(() => {
+    if (surfaceView !== 'patterns' || !activeLens) return;
+    const ac = new AbortController();
+    setLoadingPatterns(true);
+    api
+      .fetchPatterns(
+        {
+          dataset_id: activeLens.id,
+          query: queryMode === 'piped' ? queryText : activeLens.table,
+          lookback,
+          start_time: customWindow?.start,
+          end_time: customWindow?.end,
+          limit: 35,
+        },
+        governance,
+        ac.signal,
+      )
+      .then((res) => setPatternsResult(res))
+      .catch((err) => {
+        if (err.name !== 'AbortError') onToast(err.message);
+      })
+      .finally(() => setLoadingPatterns(false));
+    return () => ac.abort();
+  }, [surfaceView, activeLens?.id, queryText, queryMode, lookback, customWindow, governance]);
 
   const facets: ColumnFacetSummary[] = useMemo(() => {
     if (!arrowStore || !activeLens) return [];
@@ -970,7 +1013,7 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
           </aside>
         )}
 
-        {/* Center: Virtualized Arrow Columnar Grid */}
+        {/* Center: Virtualized Arrow Columnar Grid OR Vectorized Pattern Signatures */}
         <div className="flex-1 flex flex-col min-w-0 bg-[#0f0f12] overflow-hidden">
           <div className="h-8 px-3 border-b border-[#1c1c22] bg-[#111115] flex items-center justify-between text-[11px] font-mono text-[#787884]">
             <div className="flex items-center gap-3">
@@ -983,18 +1026,54 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
                   distributions
                 </button>
               )}
-              <span>
-                <strong className="text-[#ededf0] font-medium">{totalRows.toLocaleString()}</strong> rows
-              </span>
-              <span>·</span>
-              <span>arrow {formatBytes(arrowBytes)}</span>
-              {execElapsedMs > 0 && (
+
+              {activeLens?.fields.body && !preflight?.has_aggregation && (
+                <div className="inline-flex rounded bg-[#16161b] border border-[#26262f] p-0.5 text-[10.5px]">
+                  <button
+                    type="button"
+                    onClick={() => setSurfaceView('rows')}
+                    className={`px-2 py-[1px] rounded-sm cursor-pointer ${
+                      surfaceView === 'rows' ? 'bg-[#282833] text-white' : 'text-[#787884]'
+                    }`}
+                  >
+                    Rows
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSurfaceView('patterns')}
+                    className={`px-2 py-[1px] rounded-sm cursor-pointer ${
+                      surfaceView === 'patterns' ? 'bg-[#282833] text-white' : 'text-[#787884]'
+                    }`}
+                  >
+                    Patterns
+                  </button>
+                </div>
+              )}
+
+              {surfaceView === 'patterns' && patternsResult ? (
+                <span>
+                  <strong className="text-[#ededf0] font-medium">
+                    {patternsResult.clusters.length}
+                  </strong>{' '}
+                  signatures across {patternsResult.total_events.toLocaleString()} events ·{' '}
+                  {patternsResult.elapsed_ms}ms
+                </span>
+              ) : (
                 <>
+                  <span>
+                    <strong className="text-[#ededf0] font-medium">{totalRows.toLocaleString()}</strong> rows
+                  </span>
                   <span>·</span>
-                  <span className="text-[#a0a0ab]">{execElapsedMs}ms</span>
+                  <span>arrow {formatBytes(arrowBytes)}</span>
+                  {execElapsedMs > 0 && (
+                    <>
+                      <span>·</span>
+                      <span className="text-[#a0a0ab]">{execElapsedMs}ms</span>
+                    </>
+                  )}
                 </>
               )}
-              {liveProgress && liveProgress.rows_read > 0 && (
+              {liveProgress && liveProgress.rows_read > 0 && surfaceView === 'rows' && (
                 <span className="hidden lg:inline text-[#666672]">
                   (scanned {liveProgress.rows_read.toLocaleString()} rows)
                 </span>
@@ -1032,13 +1111,41 @@ export const ExplorerView: React.FC<ExplorerViewProps> = ({
             )}
           </div>
 
-          {execError ? (
+          {surfaceView === 'patterns' && !preflight?.has_aggregation ? (
+            <PatternsTable
+              result={patternsResult}
+              loading={loadingPatterns}
+              onFilterAnchor={(field, anchor) => {
+                const next = appendPipedFilter(queryText, field, 'contains', anchor);
+                setSurfaceView('rows');
+                setQueryMode('piped');
+                setQueryText(next);
+                executeQuery(next, 'piped');
+              }}
+              onPivotTrace={onPivotTrace}
+            />
+          ) : execError ? (
             <div className="p-4 m-3 rounded bg-[#1b1113] border border-[#3b1d21] text-xs font-mono text-[#f28b82]">
               {execError}
             </div>
-          ) : !arrowStore || arrowStore.columns.length === 0 ? (
-            <div className="flex-1 flex items-center justify-center text-xs font-mono text-[#666672]">
-              {isExecuting ? 'streaming arrow batches...' : 'no records'}
+          ) : !arrowStore || arrowStore.columns.length === 0 || arrowStore.numRows === 0 ? (
+            <div className="flex-1 flex flex-col items-center justify-center gap-2 text-xs font-mono text-[#666672]">
+              <span>{isExecuting ? 'streaming arrow batches...' : 'no records in active time window'}</span>
+              {!isExecuting && emptyBounds?.max_time && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const maxD = new Date(emptyBounds.max_time!);
+                    const endISO = new Date(maxD.getTime() + 60_000).toISOString();
+                    const startISO = new Date(maxD.getTime() - 6 * 3600_000).toISOString();
+                    setCustomWindow({ start: startISO, end: endISO });
+                  }}
+                  className="px-3 py-1.5 rounded bg-[#191815] hover:bg-[#e5a93c] hover:text-black border border-[#4a391b] text-[#e5a93c] transition cursor-pointer"
+                >
+                  Jump to latest table data ({emptyBounds.total_rows.toLocaleString()} rows ending{' '}
+                  {emptyBounds.max_time.slice(0, 16).replace('T', ' ')}Z)
+                </button>
+              )}
             </div>
           ) : (
             <div

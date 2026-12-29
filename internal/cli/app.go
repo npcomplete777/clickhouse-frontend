@@ -230,6 +230,20 @@ func bootstrapServer(
 			}
 			log.Printf("[granule] Workspace %q ready (ledger=%d, logs=%d, spans=%d, lenses=%d)",
 				sum.Database, sum.LedgerEvents, sum.RuntimeLogs, sum.DistributedSpans, sum.LensesCreated)
+
+			// Keep local developer sandbox fresh across multi-day runs / laptop sleep cycles
+			go func() {
+				ticker := time.NewTicker(45 * time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+						seed.MaintainSandboxFreshness(ctx, "default", wConn, store, db)
+					}
+				}
+			}()
 		}
 	}
 

@@ -37,9 +37,11 @@ Granule's compiler automatically:
 ### 4. Apache Arrow IPC Streaming (`internal/storage/arrowstream`)
 Results stream from ClickHouse through Go's `apache/arrow-go/v18` IPC encoder (`application/vnd.apache.arrow.stream`) straight into typed columnar vectors in the browser (`apache-arrow` + `uPlot` Canvas + window-virtualized rows), avoiding JSON serialization churn and React GC stalls.
 
-### 5. Vectorized Cohort Diff & Guarded MCP (`internal/bubbleup`, `internal/mcpserver`)
-- **Cohort Diff (BubbleUp)**: Introspects `JSONAllPaths()` and `mapKeys()` to run a single vectorized `UNION ALL` comparison between an anomalous slice and baseline traffic in <35 ms.
-- **Built-in MCP Server (`granule mcp`)**: Exposes cost-bounded, primary-key-aware tools (`list_datasets`, `preflight_query`, `execute_piped_query`, `analyze_anomaly_diff`, `inspect_finops_health`) over `stdio` and HTTP so coding and SRE agents never fire unguarded full-table scans.
+### 5. Vectorized Pattern Clustering, Service Topology, Cohort Diff & Guarded MCP
+- **Log & SQL Signature Clustering (`internal/patterns`)**: Single-pass ClickHouse SIMD RE2 normalization (`<hex>`, `<sha>`, `<id>`, `<ip>`, `<num>`) with 12-bucket sparklines and 1-click static anchor filtering across log bodies and `system.query_log`.
+- **Zero-Collector Service Map & Critical-Path Flamegraphs (`internal/topology`)**: Infers live parent-child service & GenAI agent call graphs directly from ClickHouse span tables with zero OTel service-graph collector processors, alongside exclusive self-time waterfall hotspots and top-down icicle flamegraphs.
+- **Cohort Diff / BubbleUp (`internal/bubbleup`)**: Introspects `JSONAllPaths()` and `mapKeys()` to run a single vectorized `UNION ALL` comparison between an anomalous slice and baseline traffic in <35 ms.
+- **Built-in MCP Server (`granule mcp`, `internal/mcpserver`)**: Exposes 7 cost-bounded, primary-key-aware tools (`list_datasets`, `preflight_query`, `execute_piped_query`, `analyze_anomaly_diff`, `inspect_finops_health`, `cluster_log_patterns`, `get_service_topology`) over `stdio` and HTTP so coding and SRE agents never fire unguarded full-table scans.
 
 ---
 
@@ -94,7 +96,9 @@ internal/
   ql/               Recursive-descent Piped QL parser, formatter & PREWHERE SQL compiler
   guardrail/        EXPLAIN indexes=1 analyzer, mark pruning estimator & circuit breaker
   bubbleup/         Vectorized ClickHouse differential root-cause correlation
-  finops/           system.parts profiler, column footprint & Projection/MV DDL generator
+  patterns/         In-database RE2 log & SQL signature clustering with sparklines
+  topology/         Zero-collector service & GenAI agent call-graph inference
+  finops/           system.parts profiler, live cluster vitals & Projection/MV DDL generator
   otlp/             Lightweight OTLP/HTTP JSON receiver (/v1/logs, /v1/traces)
   mcpserver/        Model Context Protocol server (github.com/modelcontextprotocol/go-sdk)
   seed/             Meridian Grid production incident dataset generator (INC-409)

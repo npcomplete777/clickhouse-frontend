@@ -122,23 +122,50 @@ func EnsureDemoWorkspace(
 	}
 
 	existingRows, _, err := conn.QueryJSONRows(ctx, storage.QueryExecutionRequest{
-		SQL:    fmt.Sprintf("SELECT count() AS cnt FROM `%s`.`settlement_ledger`", dbName),
+		SQL:    fmt.Sprintf("SELECT toUInt64(count()) AS cnt, toUnixTimestamp64Milli(max(settled_at)) AS max_ms FROM `%s`.`settlement_ledger`", dbName),
 		Limits: storage.DefaultExecutionLimits(false),
 	})
 	existingCnt := uint64(0)
+	isStale := false
 	if err == nil && len(existingRows) > 0 {
 		if v, ok := existingRows[0]["cnt"].(uint64); ok {
 			existingCnt = v
 		}
+		if maxMs, ok := existingRows[0]["max_ms"].(int64); ok && existingCnt > 0 {
+			if time.Since(time.UnixMilli(maxMs)) > 30*time.Minute {
+				isStale = true
+			}
+		}
 	}
 
 	sum := &Summary{Database: dbName}
-	if existingCnt == 0 {
+	if existingCnt == 0 || isStale {
+		if isStale {
+			_ = conn.ExecDDL(ctx, fmt.Sprintf("TRUNCATE TABLE IF EXISTS `%s`.`settlement_ledger`", dbName))
+			_ = conn.ExecDDL(ctx, fmt.Sprintf("TRUNCATE TABLE IF EXISTS `%s`.`runtime_logs`", dbName))
+			_ = conn.ExecDDL(ctx, fmt.Sprintf("TRUNCATE TABLE IF EXISTS `%s`.`distributed_spans`", dbName))
+		}
 		if err := populateMeridianTelemetry(ctx, conn, dbName, sum); err != nil {
 			return nil, err
 		}
 	} else {
 		sum.LedgerEvents = int(existingCnt)
+		if lRows, _, lErr := conn.QueryJSONRows(ctx, storage.QueryExecutionRequest{
+			SQL:    fmt.Sprintf("SELECT toUInt64(count()) AS cnt FROM `%s`.`runtime_logs`", dbName),
+			Limits: storage.DefaultExecutionLimits(false),
+		}); lErr == nil && len(lRows) > 0 {
+			if v, ok := lRows[0]["cnt"].(uint64); ok {
+				sum.RuntimeLogs = int(v)
+			}
+		}
+		if sRows, _, sErr := conn.QueryJSONRows(ctx, storage.QueryExecutionRequest{
+			SQL:    fmt.Sprintf("SELECT toUInt64(count()) AS cnt FROM `%s`.`distributed_spans`", dbName),
+			Limits: storage.DefaultExecutionLimits(false),
+		}); sErr == nil && len(sRows) > 0 {
+			if v, ok := sRows[0]["cnt"].(uint64); ok {
+				sum.DistributedSpans = int(v)
+			}
+		}
 	}
 
 	tables, err := conn.IntrospectCatalog(ctx, dbName)
@@ -741,4 +768,88 @@ func seedSavedViews(ctx context.Context, connID, dbName string, store controlsto
 	for _, v := range views {
 		_ = store.UpsertSavedView(ctx, v)
 	}
+}
+
+// MaintainSandboxFreshness runs periodically in `granule dev` mode: if the machine slept
+// overnight (>30m stale), it refreshes the 6h incident window; otherwise it emits a lightweight
+// live telemetry tick so 15m and 1h views stay continuously alive.
+func MaintainSandboxFreshness(
+	ctx context.Context,
+	connID string,
+	conn storage.WritableEngineConn,
+	store controlstore.ControlStore,
+	dbName string,
+) {
+	rows, _, err := conn.QueryJSONRows(ctx, storage.QueryExecutionRequest{
+		SQL:    fmt.Sprintf("SELECT toUInt64(count()) AS cnt, toUnixTimestamp64Milli(max(settled_at)) AS max_ms FROM `%s`.`settlement_ledger`", dbName),
+		Limits: storage.DefaultExecutionLimits(false),
+	})
+	if err != nil || len(rows) == 0 {
+		return
+	}
+	cnt, _ := rows[0]["cnt"].(uint64)
+	maxMs, _ := rows[0]["max_ms"].(int64)
+	if cnt == 0 || time.Since(time.UnixMilli(maxMs)) > 30*time.Minute {
+		_, _ = EnsureDemoWorkspace(ctx, connID, conn, store, dbName, false)
+		return
+	}
+
+	// Emit a small live heartbeat tick (2 ledger events + 2 logs + 2 spans) at now()
+	now := time.Now().UTC()
+	rng := rand.New(rand.NewSource(now.UnixNano()))
+	accounts := []string{"cursor-fast-apply", "anthropic-batch", "linear-realtime", "figma-crdt-sync"}
+	rails := []string{"fednow-iso20022", "sepa-instant-v2", "usdc-l2-sequencer"}
+	pops := []string{"iad-us-1", "fra-de-1", "tyo-hnd-2"}
+
+	acct := accounts[rng.Intn(len(accounts))]
+	rail := rails[rng.Intn(len(rails))]
+	pop := pops[rng.Intn(len(pops))]
+	lat := 38.0 + float64(rng.Intn(450))/10.0
+	usd := 1250.0 + float64(rng.Intn(6400))
+	tID := fmt.Sprintf("%016x%016x", uint64(now.UnixNano()), uint64(rng.Uint32()))
+	sRoot := fmt.Sprintf("%016x", uint64(rng.Uint64()))
+	sChild := fmt.Sprintf("%016x", uint64(rng.Uint64()))
+
+	_ = conn.InsertRows(
+		ctx,
+		fmt.Sprintf("`%s`.`settlement_ledger`", dbName),
+		[]string{"settled_at", "account_tier", "clearing_rail", "settlement_status", "workload_account", "tx_id", "trace_id", "operator_handle", "amount_usd", "latency_ms", "attempt", "context", "labels"},
+		[][]any{{
+			now, "principal", rail, "settled", acct,
+			fmt.Sprintf("tx_hb_%x", uint32(now.Unix())), tID, "sre-auto@meridian.internal", usd, lat, uint8(1),
+			fmt.Sprintf(`{"pop":%q,"tls":{"cipher":"TLS_AES_256_GCM_SHA384","resumed":true},"compute":{"gpu":"H200-SXM","tokens_k":112},"quorum_nodes":5}`, pop),
+			map[string]string{"release.sha": "a81e04c", "route.policy": "adaptive-hedged", "socket.engine": "io_uring"},
+		}},
+	)
+	_ = conn.InsertRows(
+		ctx,
+		fmt.Sprintf("`%s`.`distributed_spans`", dbName),
+		[]string{"start_time", "trace_id", "span_id", "parent_span_id", "service", "operation", "duration_ns", "duration_ms", "status", "resource", "span_attrs"},
+		[][]any{
+			{
+				now.Add(-time.Duration(lat) * time.Millisecond), tID, sRoot, "", "anycast-ingress", "POST /v2/settlement/commit",
+				uint64(lat * 1e6), lat, "OK",
+				map[string]string{"service.name": "anycast-ingress", "pop": pop},
+				map[string]string{"account.id": acct, "account.tier": "principal"},
+			},
+			{
+				now.Add(-time.Duration(lat*0.7) * time.Millisecond), tID, sChild, sRoot, "rail-gateway", "Wire::Settle (" + rail + ")",
+				uint64(lat * 0.65 * 1e6), lat * 0.65, "OK",
+				map[string]string{"service.name": "rail-gateway", "pop": pop},
+				map[string]string{"clearing.rail": rail, "http.status": "200", "tls.resumed": "true"},
+			},
+		},
+	)
+	_ = conn.InsertRows(
+		ctx,
+		fmt.Sprintf("`%s`.`runtime_logs`", dbName),
+		[]string{"ts", "service", "level", "message", "trace_id", "span_id", "resource", "attrs"},
+		[][]any{{
+			now, "ledger-sequencer", "INFO",
+			fmt.Sprintf("batch committed on %s (%s) for %s in %.1fms ($%.2f, raft_term=892)", rail, pop, acct, lat, usd),
+			tID, sChild,
+			map[string]string{"service.name": "ledger-sequencer", "pop": pop, "release.sha": "a81e04c"},
+			fmt.Sprintf(`{"http":{"status_code":200},"tls":{"resumed":true},"pop":%q,"rail":%q}`, pop, rail),
+		}},
+	)
 }

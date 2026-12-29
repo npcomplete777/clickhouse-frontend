@@ -21,6 +21,7 @@ export const SchemaMapperView: React.FC<SchemaMapperViewProps> = ({
   onToast,
 }) => {
   const [tables, setTables] = useState<TablePhysicalMeta[]>([]);
+  const [activeConnId, setActiveConnId] = useState<string>(connections[0]?.id || 'default');
   const [loadingTables, setLoadingTables] = useState<boolean>(false);
   const [selectedTable, setSelectedTable] = useState<TablePhysicalMeta | null>(null);
   const [draftLens, setDraftLens] = useState<DatasetLens | null>(null);
@@ -35,10 +36,10 @@ export const SchemaMapperView: React.FC<SchemaMapperViewProps> = ({
   const [connUser, setConnUser] = useState<string>('default');
   const [connPass, setConnPass] = useState<string>('');
 
-  const loadCatalog = async (refresh = false) => {
+  const loadCatalog = async (refresh = false, connOverride = activeConnId) => {
     setLoadingTables(true);
     try {
-      const res = await api.listCatalogTables('', '', refresh);
+      const res = await api.listCatalogTables(connOverride, '', refresh);
       const filtered = (res.tables || []).filter(
         (t) => t.database !== 'system' || t.name === 'query_log' || t.name === 'part_log',
       );
@@ -181,7 +182,15 @@ export const SchemaMapperView: React.FC<SchemaMapperViewProps> = ({
             {connections.map((c) => (
               <span
                 key={c.id}
-                className="inline-flex items-center gap-2 px-2.5 py-1 rounded bg-[#16161b] border border-[#26262f]"
+                onClick={() => {
+                  setActiveConnId(c.id);
+                  loadCatalog(false, c.id);
+                }}
+                className={`inline-flex items-center gap-2 px-2.5 py-1 rounded border cursor-pointer ${
+                  activeConnId === c.id
+                    ? 'bg-[#1c1a16] border-[#e5a93c]/60'
+                    : 'bg-[#16161b] border-[#26262f]'
+                }`}
               >
                 <span
                   className="w-1.5 h-1.5 rounded-full"
@@ -191,6 +200,23 @@ export const SchemaMapperView: React.FC<SchemaMapperViewProps> = ({
                 <span className="text-[#666672]">{c.endpoints.join(',')}</span>
                 {c.capabilities && (
                   <span className="text-[#8a8a96]">v{c.capabilities.server_version}</span>
+                )}
+                {c.id !== 'default' && (
+                  <button
+                    type="button"
+                    onClick={async (e) => {
+                      e.stopPropagation();
+                      await api.deleteConnection(c.id);
+                      await onRefreshAll();
+                      setActiveConnId('default');
+                      loadCatalog(true, 'default');
+                      onToast(`Removed connection ${c.name}`);
+                    }}
+                    className="text-[#666672] hover:text-[#ef6461] ml-1 cursor-pointer"
+                    title="Remove connection"
+                  >
+                    ×
+                  </button>
                 )}
               </span>
             ))}

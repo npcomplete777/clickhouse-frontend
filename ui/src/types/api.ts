@@ -193,6 +193,59 @@ export interface HistogramRow {
   count: number;
 }
 
+export interface LensTimeBounds {
+  total_rows: number;
+  min_time?: string;
+  max_time?: string;
+}
+
+export interface PatternCluster {
+  signature: string;
+  count: number;
+  share_pct: number;
+  top_service?: string;
+  top_severity?: string;
+  sample_body: string;
+  sample_trace_id?: string;
+  filter_anchor: string;
+  sparkline: number[];
+}
+
+export interface PatternClusterResult {
+  field: string;
+  total_events: number;
+  elapsed_ms: number;
+  executed_sql: string;
+  clusters: PatternCluster[];
+}
+
+export interface TopologyNode {
+  service: string;
+  spans: number;
+  errors: number;
+  error_pct: number;
+  p95_ms: number;
+  ai_model?: string;
+  ai_tokens?: number;
+}
+
+export interface TopologyEdge {
+  source: string;
+  target: string;
+  calls: number;
+  errors: number;
+  error_pct: number;
+  avg_ms: number;
+  p95_ms: number;
+}
+
+export interface TopologyGraph {
+  lens_id: string;
+  elapsed_ms: number;
+  nodes: TopologyNode[];
+  edges: TopologyEdge[];
+}
+
 export interface TraceSummary {
   trace_id: string;
   start_time: string;

@@ -70,16 +70,16 @@ func TestPipedParserAndCompilerOptimizations(t *testing.T) {
 		t.Fatalf("compile failed: %v", err)
 	}
 
-	if !strings.Contains(res.SQL, "PREWHERE ") || !strings.Contains(res.SQL, "merchant_tier = 'enterprise'") {
-		t.Fatalf("expected PREWHERE promotion of merchant_tier in SQL:\n%s", res.SQL)
+	if !strings.Contains(res.SQL, "PREWHERE ") || !strings.Contains(res.SQL, "_src.merchant_tier = 'enterprise'") {
+		t.Fatalf("expected PREWHERE promotion of _src.merchant_tier in SQL:\n%s", res.SQL)
 	}
-	if !strings.Contains(res.SQL, "coalesce(toString(metadata.gateway.region), '') = 'us-east-1'") {
+	if !strings.Contains(res.SQL, "coalesce(toString(_src.metadata.gateway.region), '') = 'us-east-1'") {
 		t.Fatalf("expected native JSON subcolumn path extraction in SQL:\n%s", res.SQL)
 	}
-	if !strings.Contains(res.SQL, "tags['sdk.version'] = 'v4.2'") {
+	if !strings.Contains(res.SQL, "_src.tags['sdk.version'] = 'v4.2'") {
 		t.Fatalf("expected Map key bracket extraction in SQL:\n%s", res.SQL)
 	}
-	if !strings.Contains(res.SQL, "sumIf(cart_usd, outcome = 'declined') AS lost_usd") {
+	if !strings.Contains(res.SQL, "sumIf(_src.cart_usd, _src.outcome = 'declined') AS lost_usd") {
 		t.Fatalf("expected multi-arg sumIf compilation in SQL:\n%s", res.SQL)
 	}
 	if len(res.Chips) != 5 {
@@ -130,7 +130,32 @@ func TestPipedParserAndCompilerOptimizations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compile EE failed: %v", err)
 	}
-	if !strings.Contains(resEE.SQL, "merchant_tier = 'smb'") || !strings.Contains(resEE.SQL, "'[REDACTED]' AS cart_usd") {
+	if !strings.Contains(resEE.SQL, "_src.merchant_tier = 'smb'") || !strings.Contains(resEE.SQL, "'[REDACTED]' AS cart_usd") {
 		t.Fatalf("expected EE row-level predicate and column redaction in SQL:\n%s", resEE.SQL)
+	}
+
+	// Verify EE Raw SQL GROUP BY governance rewrite + bare $__timeFilter macro expansion + QueryInput.StartTime sync
+	rawEE, err := Compile(QueryInput{
+		Mode:      ModeRawSQL,
+		Query:     "SELECT payment_provider, count() AS c, sum(cart_usd) AS s FROM meridian.commerce_checkout_events WHERE $__timeFilter GROUP BY payment_provider",
+		StartTime: start,
+		EndTime:   end,
+	}, CompileContext{
+		Lens:     lens,
+		Physical: phys,
+		Policy: plugin.PolicyMutation{
+			MandatoryPredicates: []plugin.RowPredicate{
+				{Field: "merchant_tier", Operator: "==", Value: "enterprise"},
+			},
+			RedactedColumns: []string{"cart_usd"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("compile raw EE GROUP BY failed: %v", err)
+	}
+	if !strings.Contains(rawEE.SQL, "PREWHERE merchant_tier = 'enterprise'") ||
+		!strings.Contains(rawEE.SQL, "0.0 AS cart_usd") ||
+		!strings.Contains(rawEE.SQL, "event_time >= toDateTime64('2026-12-28 22:00:00.000', 3)") {
+		t.Fatalf("expected governed inline table view with PREWHERE, numeric 0.0 masking, and bare $__timeFilter expansion in Raw SQL:\n%s", rawEE.SQL)
 	}
 }

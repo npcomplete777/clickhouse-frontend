@@ -281,4 +281,47 @@ func TestLiveClickHouseEndToEndPipeline(t *testing.T) {
 	if finOut.Snapshot.Vitals.UptimeSeconds == 0 {
 		t.Fatalf("expected live cluster vitals uptime_seconds > 0")
 	}
+
+	// 7. Verify Vectorized Pattern Clustering & Zero-Collector Service Topology
+	patBody, _ := json.Marshal(map[string]any{
+		"dataset_id": "default-meridian-runtime-logs",
+		"mode":       "piped",
+		"query":      `runtime_logs | where level in ("ERROR", "WARN")`,
+		"lookback":   "6h",
+	})
+	patResp, err := http.Post(ts.URL+"/api/v1/query/patterns", "application/json", bytes.NewReader(patBody))
+	if err != nil || patResp.StatusCode != 200 {
+		t.Fatalf("pattern clustering failed: status=%v err=%v", patResp.StatusCode, err)
+	}
+	var patOut struct {
+		TotalEvents uint64 `json:"total_events"`
+		Clusters    []struct {
+			Signature    string   `json:"signature"`
+			Count        uint64   `json:"count"`
+			FilterAnchor string   `json:"filter_anchor"`
+			Sparkline    []uint64 `json:"sparkline"`
+		} `json:"clusters"`
+	}
+	_ = json.NewDecoder(patResp.Body).Decode(&patOut)
+	patResp.Body.Close()
+	if patOut.TotalEvents == 0 || len(patOut.Clusters) == 0 || len(patOut.Clusters[0].Sparkline) != 12 {
+		t.Fatalf("unexpected pattern clustering output: %+v", patOut)
+	}
+	t.Logf("Top clustered log signature: %q (count=%d, anchor=%q)",
+		patOut.Clusters[0].Signature, patOut.Clusters[0].Count, patOut.Clusters[0].FilterAnchor)
+
+	topoResp, err := http.Get(ts.URL + "/api/v1/topology?lookback=6h")
+	if err != nil || topoResp.StatusCode != 200 {
+		t.Fatalf("service topology failed: status=%v err=%v", topoResp.StatusCode, err)
+	}
+	var topoOut struct {
+		Nodes []map[string]any `json:"nodes"`
+		Edges []map[string]any `json:"edges"`
+	}
+	_ = json.NewDecoder(topoResp.Body).Decode(&topoOut)
+	topoResp.Body.Close()
+	if len(topoOut.Nodes) < 4 || len(topoOut.Edges) < 3 {
+		t.Fatalf("expected multi-service topology DAG, got nodes=%d edges=%d", len(topoOut.Nodes), len(topoOut.Edges))
+	}
+	t.Logf("Service topology inferred %d nodes and %d directed edges", len(topoOut.Nodes), len(topoOut.Edges))
 }

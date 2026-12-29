@@ -2,6 +2,7 @@ package ql
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -38,6 +39,12 @@ func Compile(input QueryInput, cctx CompileContext) (*CompileResult, error) {
 	if cctx.DefaultLimit <= 0 {
 		cctx.DefaultLimit = 500
 	}
+	if cctx.StartTime.IsZero() && !input.StartTime.IsZero() {
+		cctx.StartTime = input.StartTime
+	}
+	if cctx.EndTime.IsZero() && !input.EndTime.IsZero() {
+		cctx.EndTime = input.EndTime
+	}
 
 	switch input.Mode {
 	case ModeRawSQL:
@@ -56,17 +63,27 @@ func compileRawSQL(input QueryInput, cctx CompileContext) (*CompileResult, error
 	}
 
 	var rewrites []string
+	defaultTsCol := ""
+	if cctx.Lens != nil && cctx.Lens.Fields.Timestamp != "" {
+		defaultTsCol = cctx.Lens.Fields.Timestamp
+	}
 	if !cctx.StartTime.IsZero() && !cctx.EndTime.IsZero() {
-		raw, rewrites = expandSQLMacros(raw, cctx.StartTime, cctx.EndTime, rewrites)
+		raw, rewrites = expandSQLMacros(raw, defaultTsCol, cctx.StartTime, cctx.EndTime, rewrites)
 	}
 
-	if len(cctx.Policy.MandatoryPredicates) > 0 {
+	if len(cctx.Policy.MandatoryPredicates) > 0 || len(cctx.Policy.RedactedColumns) > 0 {
 		var preds []string
 		for _, p := range cctx.Policy.MandatoryPredicates {
 			preds = append(preds, compilePolicyPredicate(p))
 		}
-		raw = fmt.Sprintf("SELECT * FROM (%s) AS _governed WHERE %s", raw, strings.Join(preds, " AND "))
-		rewrites = append(rewrites, "Wrapped raw SQL with mandatory row-level governance policy")
+		rewritten, ok := injectGovernedTableSubquery(raw, cctx, preds)
+		if ok {
+			raw = rewritten
+			rewrites = append(rewrites, "Rewrote target table to governed RBAC/redaction inline view")
+		} else if len(preds) > 0 {
+			raw = fmt.Sprintf("SELECT * FROM (%s) AS _governed WHERE %s", raw, strings.Join(preds, " AND "))
+			rewrites = append(rewrites, "Wrapped raw SQL with mandatory row-level governance policy")
+		}
 	}
 
 	upper := strings.ToUpper(raw)
@@ -77,6 +94,76 @@ func compileRawSQL(input QueryInput, cctx CompileContext) (*CompileResult, error
 		AppliedRewrites: rewrites,
 		HasAggregation:  hasAgg,
 	}, nil
+}
+
+// injectGovernedTableSubquery replaces references to the lens's physical table in FROM/JOIN
+// clauses with an inline governed subquery that enforces row-level WHERE predicates and
+// masks redacted columns BEFORE any outer GROUP BY or WHERE evaluation.
+func injectGovernedTableSubquery(rawSQL string, cctx CompileContext, preds []string) (string, bool) {
+	dbName := ""
+	tblName := ""
+	if cctx.Lens != nil {
+		dbName = cctx.Lens.Database
+		tblName = cctx.Lens.Table
+	} else if cctx.Physical != nil {
+		dbName = cctx.Physical.Database
+		tblName = cctx.Physical.Name
+	}
+	if tblName == "" {
+		return rawSQL, false
+	}
+
+	redacted := make(map[string]bool)
+	for _, rc := range cctx.Policy.RedactedColumns {
+		redacted[strings.ToLower(rc)] = true
+	}
+
+	upperRaw := strings.ToUpper(rawSQL)
+	usesNumericAgg := strings.Contains(upperRaw, "SUM(") || strings.Contains(upperRaw, "AVG(") || strings.Contains(upperRaw, "QUANTILE")
+
+	projCols := "*"
+	if cctx.Physical != nil && len(cctx.Physical.Columns) > 0 {
+		var cols []string
+		for _, c := range cctx.Physical.Columns {
+			if redacted[strings.ToLower(c.Name)] {
+				isNum := strings.HasPrefix(c.Type, "Float") || strings.HasPrefix(c.Type, "Int") || strings.HasPrefix(c.Type, "UInt") || strings.HasPrefix(c.Type, "Decimal")
+				if isNum && usesNumericAgg {
+					cols = append(cols, fmt.Sprintf("0.0 AS %s", quoteIdent(c.Name)))
+				} else {
+					cols = append(cols, fmt.Sprintf("'[REDACTED]' AS %s", quoteIdent(c.Name)))
+				}
+			} else {
+				cols = append(cols, quoteIdent(c.Name))
+			}
+		}
+		projCols = strings.Join(cols, ", ")
+	}
+
+	fullSource := quoteIdent(tblName)
+	if dbName != "" {
+		fullSource = fmt.Sprintf("%s.%s", quoteIdent(dbName), quoteIdent(tblName))
+	}
+
+	whereClause := ""
+	if len(preds) > 0 {
+		kw := "WHERE"
+		if cctx.Physical != nil && strings.Contains(cctx.Physical.Engine, "MergeTree") {
+			kw = "PREWHERE"
+		}
+		whereClause = fmt.Sprintf(" %s %s", kw, strings.Join(preds, " AND "))
+	}
+
+	subquery := fmt.Sprintf("(SELECT %s FROM %s%s) AS %s", projCols, fullSource, whereClause, quoteIdent(tblName))
+
+	// Match FROM/JOIN [db.]table (with optional backticks) followed by word boundary
+	pattern := fmt.Sprintf(`(?i)\b(FROM|JOIN)\s+(?:`+"`?%s`?\\."+`)?`+"`?%s`?"+`\b`,
+		regexp.QuoteMeta(dbName), regexp.QuoteMeta(tblName))
+	re, err := regexp.Compile(pattern)
+	if err != nil || !re.MatchString(rawSQL) {
+		return rawSQL, false
+	}
+	replaced := re.ReplaceAllString(rawSQL, "$1 "+subquery)
+	return replaced, true
 }
 
 func compilePromQLPassThrough(input QueryInput, cctx CompileContext) (*CompileResult, error) {
@@ -152,15 +239,15 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 
 	isMergeTree := cctx.Physical != nil && strings.Contains(cctx.Physical.Engine, "MergeTree")
 
-	// 1. Inject mandatory EE RBAC row-level policy predicates
+	// 1. Inject mandatory EE RBAC row-level policy predicates (qualified on _src to prevent ClickHouse SELECT alias shadowing)
 	for _, mp := range cctx.Policy.MandatoryPredicates {
-		predSQL := compilePolicyPredicate(mp)
+		predSQL := compilePolicyPredicateQualified(mp, "_src")
 		if isMergeTree && isPrewhereEligibleField(mp.Field, colIndex) {
 			prewhereClauses = append(prewhereClauses, predSQL)
 		} else {
 			whereClauses = append(whereClauses, predSQL)
 		}
-		rewrites = append(rewrites, fmt.Sprintf("Injected RBAC predicate: %s", predSQL))
+		rewrites = append(rewrites, fmt.Sprintf("Injected RBAC predicate: %s", compilePolicyPredicate(mp)))
 	}
 
 	// 2. Inject time window bounds if configured and not explicitly overridden in query
@@ -169,11 +256,12 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 		tsCol = cctx.Lens.Fields.Timestamp
 	}
 	if tsCol != "" && !cctx.StartTime.IsZero() && !cctx.EndTime.IsZero() && !astMentionsField(ast, tsCol) {
+		qTs := qualifySrc(tsCol)
 		timeBound := fmt.Sprintf(
 			"%s >= toDateTime64(%s, 3) AND %s <= toDateTime64(%s, 3)",
-			quoteIdent(tsCol),
+			qTs,
 			quoteSQLString(cctx.StartTime.UTC().Format("2006-01-02 15:04:05.000")),
-			quoteIdent(tsCol),
+			qTs,
 			quoteSQLString(cctx.EndTime.UTC().Format("2006-01-02 15:04:05.000")),
 		)
 		if isMergeTree && isPrewhereEligibleField(tsCol, colIndex) {
@@ -286,25 +374,26 @@ func compilePiped(input QueryInput, cctx CompileContext) (*CompileResult, error)
 				if redacted[strings.ToLower(col.Name)] {
 					selectCols = append(selectCols, fmt.Sprintf("'[REDACTED]' AS %s", quoteIdent(col.Name)))
 				} else if col.IsJSON {
-					selectCols = append(selectCols, fmt.Sprintf("toJSONString(%s) AS %s", quoteIdent(col.Name), quoteIdent(col.Name)))
+					selectCols = append(selectCols, fmt.Sprintf("toJSONString(%s) AS %s", qualifySrc(col.Name), quoteIdent(col.Name)))
 				} else {
-					selectCols = append(selectCols, quoteIdent(col.Name))
+					selectCols = append(selectCols, fmt.Sprintf("%s AS %s", qualifySrc(col.Name), quoteIdent(col.Name)))
 				}
 			}
 		} else {
-			selectCols = append(selectCols, "*")
+			selectCols = append(selectCols, "_src.*")
 		}
 		for _, alias := range extendAliases {
 			selectCols = append(selectCols, fmt.Sprintf("%s AS %s", extendExprs[alias], quoteIdent(alias)))
 		}
 	}
 
-	// 5. Assemble formatted ClickHouse SQL
+	// 5. Assemble formatted ClickHouse SQL (table aliased AS _src so SELECT aliases never shadow WHERE/PREWHERE columns!)
 	var sqlBuilder strings.Builder
 	sqlBuilder.WriteString("SELECT\n  ")
 	sqlBuilder.WriteString(strings.Join(selectCols, ",\n  "))
 	sqlBuilder.WriteString("\nFROM ")
 	sqlBuilder.WriteString(fullTable)
+	sqlBuilder.WriteString(" AS _src")
 
 	if len(prewhereClauses) > 0 {
 		sqlBuilder.WriteString("\nPREWHERE ")
@@ -392,15 +481,16 @@ func buildHistogramSQL(fullTable, tsCol string, cctx CompileContext, prewhereCla
 
 	var sb strings.Builder
 	sb.WriteString("SELECT\n  ")
-	sb.WriteString(fmt.Sprintf("toStartOfInterval(%s, INTERVAL %d SECOND) AS bucket_ts,\n  ", quoteIdent(tsCol), stepSec))
+	sb.WriteString(fmt.Sprintf("toStartOfInterval(%s, INTERVAL %d SECOND) AS bucket_ts,\n  ", qualifySrc(tsCol), stepSec))
 	if groupCol != "" {
-		sb.WriteString(fmt.Sprintf("toString(%s) AS series_group,\n  ", quoteIdent(groupCol)))
+		sb.WriteString(fmt.Sprintf("toString(%s) AS series_group,\n  ", qualifySrc(groupCol)))
 	} else {
 		sb.WriteString("'events' AS series_group,\n  ")
 	}
 	sb.WriteString("count() AS count")
 	sb.WriteString("\nFROM ")
 	sb.WriteString(fullTable)
+	sb.WriteString(" AS _src")
 	if len(prewhereClauses) > 0 {
 		sb.WriteString("\nPREWHERE ")
 		sb.WriteString(strings.Join(prewhereClauses, " AND "))
@@ -594,11 +684,11 @@ func resolveIdent(ident string, cctx CompileContext, colIndex map[string]storage
 	}
 
 	if col, ok := colIndex[ident]; ok {
-		return quoteIdent(col.Name), isPrewhereEligibleColumn(col)
+		return qualifySrc(col.Name), isPrewhereEligibleColumn(col)
 	}
 	for _, col := range colIndex {
 		if strings.EqualFold(col.Name, ident) {
-			return quoteIdent(col.Name), isPrewhereEligibleColumn(col)
+			return qualifySrc(col.Name), isPrewhereEligibleColumn(col)
 		}
 	}
 
@@ -641,20 +731,21 @@ func resolveIdent(ident string, cctx CompileContext, colIndex map[string]storage
 }
 
 func compileAttributeAccess(bag semantic.AttributeBag, keyPath string, numericHint bool) string {
+	bagRef := qualifySrc(bag.Column)
 	switch bag.Storage {
 	case semantic.StorageNativeJSON:
 		var safeSegs []string
 		for _, seg := range strings.Split(keyPath, ".") {
 			safeSegs = append(safeSegs, quoteIdentIfSpecial(seg))
 		}
-		rawAccess := fmt.Sprintf("%s.%s", quoteIdent(bag.Column), strings.Join(safeSegs, "."))
+		rawAccess := fmt.Sprintf("%s.%s", bagRef, strings.Join(safeSegs, "."))
 		if numericHint {
 			return fmt.Sprintf("toFloat64OrZero(coalesce(toString(%s), ''))", rawAccess)
 		}
 		return fmt.Sprintf("coalesce(toString(%s), '')", rawAccess)
 
 	case semantic.StorageMapString:
-		access := fmt.Sprintf("%s[%s]", quoteIdent(bag.Column), quoteSQLString(keyPath))
+		access := fmt.Sprintf("%s[%s]", bagRef, quoteSQLString(keyPath))
 		if numericHint {
 			return fmt.Sprintf("toFloat64OrZero(%s)", access)
 		}
@@ -662,9 +753,9 @@ func compileAttributeAccess(bag semantic.AttributeBag, keyPath string, numericHi
 
 	default:
 		if numericHint {
-			return fmt.Sprintf("JSONExtractFloat(%s, %s)", quoteIdent(bag.Column), quoteSQLString(keyPath))
+			return fmt.Sprintf("JSONExtractFloat(%s, %s)", bagRef, quoteSQLString(keyPath))
 		}
-		return fmt.Sprintf("JSONExtractString(%s, %s)", quoteIdent(bag.Column), quoteSQLString(keyPath))
+		return fmt.Sprintf("JSONExtractString(%s, %s)", bagRef, quoteSQLString(keyPath))
 	}
 }
 
@@ -789,7 +880,10 @@ func parseDurationSeconds(dur string) int {
 	return int(f * float64(mult))
 }
 
-func expandSQLMacros(sql string, start, end time.Time, rewrites []string) (string, []string) {
+func expandSQLMacros(sql string, defaultTsCol string, start, end time.Time, rewrites []string) (string, []string) {
+	startStr := quoteSQLString(start.UTC().Format("2006-01-02 15:04:05.000"))
+	endStr := quoteSQLString(end.UTC().Format("2006-01-02 15:04:05.000"))
+
 	for {
 		idx := strings.Index(sql, "$__timeFilter(")
 		if idx == -1 {
@@ -804,12 +898,31 @@ func expandSQLMacros(sql string, start, end time.Time, rewrites []string) (strin
 		replacement := fmt.Sprintf(
 			"(%s >= toDateTime64(%s, 3) AND %s <= toDateTime64(%s, 3))",
 			col,
-			quoteSQLString(start.UTC().Format("2006-01-02 15:04:05.000")),
+			startStr,
 			col,
-			quoteSQLString(end.UTC().Format("2006-01-02 15:04:05.000")),
+			endStr,
 		)
 		sql = sql[:idx] + replacement + rest[closeIdx+1:]
 		rewrites = append(rewrites, fmt.Sprintf("Expanded $__timeFilter(%s) macro", col))
+	}
+
+	if strings.Contains(sql, "$__timeFilter") {
+		replacement := "(1 = 1)"
+		if defaultTsCol != "" {
+			qCol := quoteIdent(defaultTsCol)
+			replacement = fmt.Sprintf(
+				"(%s >= toDateTime64(%s, 3) AND %s <= toDateTime64(%s, 3))",
+				qCol,
+				startStr,
+				qCol,
+				endStr,
+			)
+			rewrites = append(rewrites, fmt.Sprintf("Expanded bare $__timeFilter macro to %s", defaultTsCol))
+		} else {
+			rewrites = append(rewrites, "Expanded bare $__timeFilter macro")
+		}
+		bareRe := regexp.MustCompile(`\$__timeFilter\b`)
+		sql = bareRe.ReplaceAllString(sql, replacement)
 	}
 	return sql, rewrites
 }
@@ -823,6 +936,22 @@ func compilePolicyPredicate(p plugin.RowPredicate) string {
 		return fmt.Sprintf("%s IN (%s)", quoteIdent(p.Field), strings.Join(vals, ", "))
 	}
 	return fmt.Sprintf("%s = %s", quoteIdent(p.Field), quoteSQLString(p.Value))
+}
+
+func compilePolicyPredicateQualified(p plugin.RowPredicate, tblAlias string) string {
+	col := fmt.Sprintf("%s.%s", tblAlias, quoteIdent(p.Field))
+	if p.Operator == "in" && len(p.Values) > 0 {
+		var vals []string
+		for _, v := range p.Values {
+			vals = append(vals, quoteSQLString(v))
+		}
+		return fmt.Sprintf("%s IN (%s)", col, strings.Join(vals, ", "))
+	}
+	return fmt.Sprintf("%s = %s", col, quoteSQLString(p.Value))
+}
+
+func qualifySrc(colName string) string {
+	return "_src." + quoteIdent(colName)
 }
 
 func quoteIdent(name string) string {

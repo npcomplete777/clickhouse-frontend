@@ -23,6 +23,7 @@ build-nochdb:
 	go build -tags nochdb -ldflags="-s -w" -trimpath -o $(BINARY_DIR)/granule-cloud ./cmd/granule
 
 test:
+	cd $(UI_DIR) && npm test
 	go test -v -race ./pkg/... ./internal/... ./ee/...
 
 dev: build-oss

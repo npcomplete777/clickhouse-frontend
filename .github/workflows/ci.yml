@@ -21,10 +21,11 @@ jobs:
         with:
           go-version-file: 'go.mod'
 
-      - name: Build Frontend Bundle
+      - name: Build & Test Frontend Bundle
         working-directory: ui
         run: |
           npm ci
+          npm test
           npm run build
 
       - name: Run Go Unit Tests

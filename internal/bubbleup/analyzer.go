@@ -115,7 +115,7 @@ func Analyze(
 		return nil, fmt.Errorf("no categorical dimensions found on %s.%s for differential comparison", lens.Database, lens.Table)
 	}
 
-	fullTable := fmt.Sprintf("`%s`.`%s`", lens.Database, lens.Table)
+	fullTable := fmt.Sprintf("`%s`.`%s` AS _src", lens.Database, lens.Table)
 
 	// 1. Get exact cohort totals first in a single scan
 	totalsSQL := fmt.Sprintf(
@@ -315,7 +315,7 @@ func discoverCandidateDimensions(
 	}
 
 	// Introspect top dynamic keys from Map / Native JSON attribute bags on a quick 1,000-row sample!
-	fullTable := fmt.Sprintf("`%s`.`%s`", lens.Database, lens.Table)
+	fullTable := fmt.Sprintf("`%s`.`%s` AS _src", lens.Database, lens.Table)
 	for _, bag := range lens.AttributeBags {
 		if len(out) >= 9 {
 			break

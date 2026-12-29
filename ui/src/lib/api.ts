@@ -6,12 +6,15 @@ import {
   ExecutionEvent,
   FinOpsSnapshot,
   HistogramRow,
+  LensTimeBounds,
   MCPToolDescriptor,
+  PatternClusterResult,
   PreflightReport,
   QueryMode,
   SavedView,
   SimGovernanceProfile,
   TablePhysicalMeta,
+  TopologyGraph,
   TraceDetail,
   TraceSummary,
 } from '../types/api';
@@ -51,6 +54,14 @@ export const api = {
     fetchJSON<{ ok: boolean }>(`/api/v1/connections/${encodeURIComponent(id)}/test`, {
       method: 'POST',
     }),
+
+  deleteConnection: (id: string) =>
+    fetchJSON<{ deleted: string }>(`/api/v1/connections/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  getLensTimeBounds: (lensId: string) =>
+    fetchJSON<LensTimeBounds>(`/api/v1/lenses/${encodeURIComponent(lensId)}/time-bounds`),
 
   listCatalogTables: (connectionId = '', database = '', refresh = false) =>
     fetchJSON<{ tables: TablePhysicalMeta[] }>(
@@ -230,6 +241,32 @@ export const api = {
         sim_enterprise: gov?.simEnterprise || false,
       }),
     }),
+
+  fetchPatterns: (
+    params: {
+      dataset_id: string;
+      query: string;
+      lookback?: string;
+      start_time?: string;
+      end_time?: string;
+      limit?: number;
+    },
+    gov?: SimGovernanceProfile,
+    signal?: AbortSignal,
+  ) =>
+    fetchJSON<PatternClusterResult>('/api/v1/query/patterns', {
+      method: 'POST',
+      headers: gov?.headers,
+      signal,
+      body: JSON.stringify({
+        ...params,
+        mode: 'piped',
+        sim_enterprise: gov?.simEnterprise || false,
+      }),
+    }),
+
+  fetchTopology: (lookback = '6h') =>
+    fetchJSON<TopologyGraph>(`/api/v1/topology?lookback=${encodeURIComponent(lookback)}`),
 
   killQuery: (queryId: string) =>
     fetchJSON<{ killed: string }>(`/api/v1/query/${encodeURIComponent(queryId)}`, {

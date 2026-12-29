@@ -13,9 +13,12 @@ import (
 	"github.com/npcomplete777/clickhouse-frontend/internal/controlstore"
 	"github.com/npcomplete777/clickhouse-frontend/internal/finops"
 	"github.com/npcomplete777/clickhouse-frontend/internal/guardrail"
+	"github.com/npcomplete777/clickhouse-frontend/internal/patterns"
 	"github.com/npcomplete777/clickhouse-frontend/internal/ql"
 	"github.com/npcomplete777/clickhouse-frontend/internal/storage"
+	"github.com/npcomplete777/clickhouse-frontend/internal/topology"
 	"github.com/npcomplete777/clickhouse-frontend/pkg/plugin"
+	"github.com/npcomplete777/clickhouse-frontend/pkg/semantic"
 )
 
 // ToolDescriptor documents an exposed guarded MCP tool for both stdio agents and the UI inspector.
@@ -82,6 +85,22 @@ func (s *Service) Descriptors() []ToolDescriptor {
 			},
 		},
 		{
+			Name:        "cluster_log_patterns",
+			Description: "Cluster log messages or SQL queries into structural templates with 12-bucket trend sparklines inside ClickHouse SIMD execution.",
+			SampleArgs: map[string]any{
+				"dataset_id":     "default-meridian-runtime-logs",
+				"piped_query":    `runtime_logs | where level in ("ERROR", "WARN")`,
+				"lookback_hours": 6,
+			},
+		},
+		{
+			Name:        "get_service_topology",
+			Description: "Infer live service-to-service & AI-agent call topology, error rates, and p95 latencies directly from ClickHouse distributed spans.",
+			SampleArgs: map[string]any{
+				"lookback_hours": 6,
+			},
+		},
+		{
 			Name:        "inspect_finops_health",
 			Description: "Inspect ClickHouse MergeTree active parts, compression ratios, expensive queries from system.query_log, and Materialized View / Projection DDL recommendations.",
 			SampleArgs: map[string]any{
@@ -89,6 +108,18 @@ func (s *Service) Descriptors() []ToolDescriptor {
 			},
 		},
 	}
+}
+
+type PatternClusterArgs struct {
+	DatasetID     string `json:"dataset_id"`
+	PipedQuery    string `json:"piped_query,omitempty"`
+	LookbackHours int    `json:"lookback_hours,omitempty"`
+	Limit         int    `json:"limit,omitempty"`
+}
+
+type TopologyArgs struct {
+	DatasetID     string `json:"dataset_id,omitempty"`
+	LookbackHours int    `json:"lookback_hours,omitempty"`
 }
 
 type ListDatasetsArgs struct {
@@ -237,6 +268,81 @@ func (s *Service) CallToolDirect(ctx context.Context, principal plugin.Principal
 			EndTime:          end,
 		})
 
+	case "cluster_log_patterns":
+		var args PatternClusterArgs
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return nil, err
+		}
+		lens, err := s.store.GetLens(ctx, args.DatasetID)
+		if err != nil {
+			return nil, err
+		}
+		conn, _, err := s.getConn(ctx, lens.ConnectionID)
+		if err != nil {
+			return nil, err
+		}
+		phys, _ := s.catalog.GetTable(ctx, lens.ConnectionID, conn, lens.Database, lens.Table)
+		hours := args.LookbackHours
+		if hours <= 0 {
+			hours = 6
+		}
+		end := time.Now().UTC()
+		start := end.Add(-time.Duration(hours) * time.Hour)
+		limit := args.Limit
+		if limit <= 0 {
+			limit = 25
+		}
+		return patterns.Cluster(ctx, conn, lens, phys, patterns.Request{
+			BaseQuery: args.PipedQuery,
+			StartTime: start,
+			EndTime:   end,
+			Limit:     limit,
+		})
+
+	case "get_service_topology":
+		var args TopologyArgs
+		if len(rawArgs) > 0 {
+			_ = json.Unmarshal(rawArgs, &args)
+		}
+		var traceLens *semantic.DatasetLens
+		if args.DatasetID != "" {
+			l, err := s.store.GetLens(ctx, args.DatasetID)
+			if err != nil {
+				return nil, err
+			}
+			traceLens = l
+		} else {
+			lenses, err := s.store.ListLenses(ctx, "")
+			if err != nil {
+				return nil, err
+			}
+			for i := range lenses {
+				for _, c := range lenses[i].Capabilities() {
+					if c == "trace_waterfall" {
+						traceLens = &lenses[i]
+						break
+					}
+				}
+				if traceLens != nil {
+					break
+				}
+			}
+		}
+		if traceLens == nil {
+			return nil, fmt.Errorf("no trace dataset lens configured")
+		}
+		conn, _, err := s.getConn(ctx, traceLens.ConnectionID)
+		if err != nil {
+			return nil, err
+		}
+		hours := args.LookbackHours
+		if hours <= 0 {
+			hours = 6
+		}
+		end := time.Now().UTC()
+		start := end.Add(-time.Duration(hours) * time.Hour)
+		return topology.Build(ctx, conn, traceLens, start, end)
+
 	case "inspect_finops_health":
 		var args FinOpsArgs
 		if len(rawArgs) > 0 {
@@ -351,6 +457,24 @@ func (s *Service) BuildMCPServer() *mcp.Server {
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args FinOpsArgs) (*mcp.CallToolResult, any, error) {
 		raw, _ := json.Marshal(args)
 		res, err := s.CallToolDirect(ctx, p, "inspect_finops_health", raw)
+		return toMCPResult(res, err)
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "cluster_log_patterns",
+		Description: "Cluster log messages or SQL queries into structural templates with trend sparklines inside ClickHouse.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, args PatternClusterArgs) (*mcp.CallToolResult, any, error) {
+		raw, _ := json.Marshal(args)
+		res, err := s.CallToolDirect(ctx, p, "cluster_log_patterns", raw)
+		return toMCPResult(res, err)
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "get_service_topology",
+		Description: "Infer live service dependency topology, error rates, and p95 latencies from ClickHouse spans.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, args TopologyArgs) (*mcp.CallToolResult, any, error) {
+		raw, _ := json.Marshal(args)
+		res, err := s.CallToolDirect(ctx, p, "get_service_topology", raw)
 		return toMCPResult(res, err)
 	})
 

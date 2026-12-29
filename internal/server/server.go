@@ -24,10 +24,12 @@ import (
 	"github.com/npcomplete777/clickhouse-frontend/internal/guardrail"
 	"github.com/npcomplete777/clickhouse-frontend/internal/mcpserver"
 	"github.com/npcomplete777/clickhouse-frontend/internal/otlp"
+	"github.com/npcomplete777/clickhouse-frontend/internal/patterns"
 	"github.com/npcomplete777/clickhouse-frontend/internal/ql"
 	"github.com/npcomplete777/clickhouse-frontend/internal/seed"
 	"github.com/npcomplete777/clickhouse-frontend/internal/semantic/presets"
 	"github.com/npcomplete777/clickhouse-frontend/internal/storage"
+	"github.com/npcomplete777/clickhouse-frontend/internal/topology"
 	"github.com/npcomplete777/clickhouse-frontend/pkg/plugin"
 	"github.com/npcomplete777/clickhouse-frontend/pkg/semantic"
 )
@@ -195,6 +197,7 @@ func (s *Server) Router() http.Handler {
 		api.Get("/lenses", s.handleListLenses)
 		api.Post("/lenses", s.handleUpsertLens)
 		api.Get("/lenses/{id}", s.handleGetLens)
+		api.Get("/lenses/{id}/time-bounds", s.handleGetLensTimeBounds)
 		api.Get("/lenses/{id}/yaml", s.handleExportLensYAML)
 		api.Post("/lenses/import-yaml", s.handleImportLensYAML)
 		api.Delete("/lenses/{id}", s.handleDeleteLens)
@@ -203,17 +206,19 @@ func (s *Server) Router() http.Handler {
 		api.Post("/views", s.handleUpsertView)
 		api.Delete("/views/{id}", s.handleDeleteView)
 
-		// Bi-Directional Query Pre-Flight, AST Mutation, Arrow Execution, Histogram, SSE Telemetry, & Kill
+		// Bi-Directional Query Pre-Flight, AST Mutation, Arrow Execution, Histogram, Patterns, SSE Telemetry, & Kill
 		api.Post("/query/preflight", s.handleQueryPreflight)
 		api.Post("/query/mutate", s.handleQueryMutate)
 		api.Post("/query/execute", s.handleQueryExecuteArrow)
 		api.Post("/query/histogram", s.handleQueryHistogram)
+		api.Post("/query/patterns", s.handleQueryPatterns)
 		api.Get("/query/{query_id}/events", s.handleQueryEventsSSE)
 		api.Delete("/query/{query_id}", s.handleKillQuery)
 
-		// Correlated Distributed & GenAI Trace Waterfall
+		// Correlated Distributed & GenAI Trace Waterfall + Zero-Collector Service Topology
 		api.Get("/traces", s.handleListTraces)
 		api.Get("/traces/{trace_id}", s.handleGetTraceDetail)
+		api.Get("/topology", s.handleGetTopology)
 
 		// In-Database BubbleUp Differential Root-Cause Correlation
 		api.Post("/bubbleup", s.handleBubbleUp)
@@ -497,6 +502,54 @@ func (s *Server) handleExportLensYAML(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/x-yaml; charset=utf-8")
 	_, _ = w.Write([]byte(yml))
+}
+
+func (s *Server) handleGetLensTimeBounds(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	lens, err := s.cfg.Store.GetLens(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if lens.Fields.Timestamp == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"total_rows": 0})
+		return
+	}
+	conn, _, err := s.GetEngineConn(r.Context(), lens.ConnectionID)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	tsCol := fmt.Sprintf("`%s`", strings.ReplaceAll(lens.Fields.Timestamp, "`", ""))
+	sql := fmt.Sprintf(
+		"SELECT toUInt64(count()) AS total_rows, toUnixTimestamp64Milli(toDateTime64(min(%s), 3)) AS min_ms, toUnixTimestamp64Milli(toDateTime64(max(%s), 3)) AS max_ms FROM `%s`.`%s`",
+		tsCol, tsCol, lens.Database, lens.Table,
+	)
+	rows, _, err := conn.QueryJSONRows(r.Context(), storage.QueryExecutionRequest{
+		SQL:    sql,
+		Limits: storage.DefaultExecutionLimits(true),
+	})
+	if err != nil || len(rows) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"total_rows": 0})
+		return
+	}
+	var total uint64
+	if v, ok := rows[0]["total_rows"].(uint64); ok {
+		total = v
+	}
+	minISO := ""
+	maxISO := ""
+	if minMs, ok := rows[0]["min_ms"].(int64); ok && minMs > 0 {
+		minISO = time.UnixMilli(minMs).UTC().Format(time.RFC3339)
+	}
+	if maxMs, ok := rows[0]["max_ms"].(int64); ok && maxMs > 0 {
+		maxISO = time.UnixMilli(maxMs).UTC().Format(time.RFC3339)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"total_rows": total,
+		"min_time":   minISO,
+		"max_time":   maxISO,
+	})
 }
 
 func (s *Server) handleImportLensYAML(w http.ResponseWriter, r *http.Request) {
@@ -862,6 +915,63 @@ func (s *Server) handleQueryHistogram(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleQueryPatterns(w http.ResponseWriter, r *http.Request) {
+	var qreq queryAPIRequest
+	if err := json.NewDecoder(r.Body).Decode(&qreq); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+
+	principal, lens, phys, conn, _, input, _, err := s.resolveQueryContext(r.Context(), r, qreq)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if lens == nil {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("dataset_id is required for pattern clustering"))
+		return
+	}
+
+	polMutator := s.cfg.PolicyMutator
+	if qreq.SimEnterprise || r.Header.Get("X-Granule-Sim-Role") != "" || r.Header.Get("X-Granule-Sim-Tier") != "" {
+		polMutator = rbac.NewMutator()
+	}
+	pol, err := polMutator.EvaluatePolicy(r.Context(), principal, lens.ID, lens.Database, lens.Table)
+	if err != nil {
+		writeErr(w, http.StatusForbidden, err)
+		return
+	}
+
+	res, err := patterns.Cluster(r.Context(), conn, lens, phys, patterns.Request{
+		BaseQuery: input.Query,
+		Policy:    pol,
+		StartTime: input.StartTime,
+		EndTime:   input.EndTime,
+		Limit:     qreq.Limit,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleGetTopology(w http.ResponseWriter, r *http.Request) {
+	lookback := r.URL.Query().Get("lookback")
+	traceLens, conn, err := s.findLensByCapabilities(r.Context(), "trace_waterfall")
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	start, end := parseTimeWindow("", "", lookback)
+	graph, err := topology.Build(r.Context(), conn, traceLens, start, end)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, graph)
+}
+
 func (s *Server) handleQueryEventsSSE(w http.ResponseWriter, r *http.Request) {
 	queryID := chi.URLParam(r, "query_id")
 	flusher, ok := w.(http.Flusher)
@@ -946,21 +1056,56 @@ func (s *Server) handleListTraces(w http.ResponseWriter, r *http.Request) {
 	nameCol := traceLens.Fields.Body
 	statusCol := traceLens.Fields.Severity
 
-	durExpr := "duration_ms"
+	durExpr := "0.0"
 	if traceLens.Fields.DurationMs != "" {
-		durExpr = fmt.Sprintf("`%s`", traceLens.Fields.DurationMs)
+		durExpr = fmt.Sprintf("_sp.`%s`", traceLens.Fields.DurationMs)
 	} else if traceLens.Fields.DurationNs != "" {
-		durExpr = fmt.Sprintf("(`%s` / 1e6)", traceLens.Fields.DurationNs)
+		durExpr = fmt.Sprintf("(_sp.`%s` / 1e6)", traceLens.Fields.DurationNs)
+	}
+
+	rootSvcExpr := "''"
+	if svcCol != "" {
+		if parentCol != "" {
+			rootSvcExpr = fmt.Sprintf("argMinIf(_sp.`%s`, _sp.`%s`, _sp.`%s` = '')", svcCol, tsCol, parentCol)
+		} else {
+			rootSvcExpr = fmt.Sprintf("argMin(_sp.`%s`, _sp.`%s`)", svcCol, tsCol)
+		}
+	}
+	rootNameExpr := "''"
+	if nameCol != "" {
+		if parentCol != "" {
+			rootNameExpr = fmt.Sprintf("argMinIf(_sp.`%s`, _sp.`%s`, _sp.`%s` = '')", nameCol, tsCol, parentCol)
+		} else {
+			rootNameExpr = fmt.Sprintf("argMin(_sp.`%s`, _sp.`%s`)", nameCol, tsCol)
+		}
+	}
+	errSpansExpr := "toUInt64(0)"
+	if statusCol != "" {
+		errSpansExpr = fmt.Sprintf("toUInt64(countIf(positionCaseInsensitive(toString(_sp.`%s`), 'ERROR') > 0))", statusCol)
+	}
+	servicesArrExpr := "CAST([] AS Array(String))"
+	if svcCol != "" {
+		servicesArrExpr = fmt.Sprintf("groupUniqArray(_sp.`%s`)", svcCol)
 	}
 
 	// Resolve Map/JSON attribute bag for GenAI model & token rollup dynamically from the lens
 	aiModelExpr := "''"
 	aiTokensExpr := "toUInt64(0)"
 	for _, bag := range traceLens.AttributeBags {
-		if bag.Storage == semantic.StorageMapString && bag.Column != "resource" && bag.Column != "ResourceAttributes" {
-			col := fmt.Sprintf("`%s`", bag.Column)
+		if bag.Column == "resource" || bag.Column == "ResourceAttributes" {
+			continue
+		}
+		col := fmt.Sprintf("_sp.`%s`", bag.Column)
+		if bag.Storage == semantic.StorageMapString {
 			aiModelExpr = fmt.Sprintf("anyIf(%s['gen_ai.request.model'], %s['gen_ai.request.model'] != '')", col, col)
 			aiTokensExpr = fmt.Sprintf("sum(toUInt64OrZero(%s['gen_ai.usage.input_tokens']) + toUInt64OrZero(%s['gen_ai.usage.output_tokens']))", col, col)
+			break
+		} else if bag.Storage == semantic.StorageNativeJSON {
+			mRef := fmt.Sprintf("ifNull(toString(%s.gen_ai.request.model), '')", col)
+			inRef := fmt.Sprintf("toUInt64OrZero(ifNull(toString(%s.gen_ai.usage.input_tokens), '0'))", col)
+			outRef := fmt.Sprintf("toUInt64OrZero(ifNull(toString(%s.gen_ai.usage.output_tokens), '0'))", col)
+			aiModelExpr = fmt.Sprintf("anyIf(%s, %s != '')", mRef, mRef)
+			aiTokensExpr = fmt.Sprintf("sum(%s + %s)", inRef, outRef)
 			break
 		}
 	}
@@ -980,29 +1125,30 @@ func (s *Server) handleListTraces(w http.ResponseWriter, r *http.Request) {
 		havingSQL = "HAVING " + strings.Join(having, " AND ")
 	}
 
+	// Qualify every physical column via `_sp.` so SELECT aliases (like `AS start_time`) never shadow WHERE predicates in ClickHouse!
 	sql := fmt.Sprintf(`
 		SELECT
-			`+"`%s`"+` AS trace_id,
-			min(`+"`%s`"+`) AS start_time,
-			argMinIf(`+"`%s`"+`, `+"`%s`"+`, `+"`%s`"+` = '') AS root_service,
-			argMinIf(`+"`%s`"+`, `+"`%s`"+`, `+"`%s`"+` = '') AS root_span_name,
+			_sp.`+"`%s`"+` AS trace_id,
+			min(_sp.`+"`%s`"+`) AS start_time,
+			%s AS root_service,
+			%s AS root_span_name,
 			max(%s) AS duration_ms,
 			toUInt64(count()) AS span_count,
-			toUInt64(countIf(positionCaseInsensitive(toString(`+"`%s`"+`), 'ERROR') > 0)) AS error_spans,
-			groupUniqArray(`+"`%s`"+`) AS services,
+			%s AS error_spans,
+			%s AS services,
 			%s AS ai_model,
 			%s AS ai_tokens
-		FROM %s
-		WHERE `+"`%s`"+` >= toDateTime64('%s', 3) AND `+"`%s`"+` <= toDateTime64('%s', 3)
+		FROM %s AS _sp
+		WHERE _sp.`+"`%s`"+` >= toDateTime64('%s', 3) AND _sp.`+"`%s`"+` <= toDateTime64('%s', 3)
 		GROUP BY trace_id
 		%s
 		ORDER BY start_time DESC
 		LIMIT 120
 	`,
 		traceCol, tsCol,
-		svcCol, tsCol, parentCol,
-		nameCol, tsCol, parentCol,
-		durExpr, statusCol, svcCol,
+		rootSvcExpr,
+		rootNameExpr,
+		durExpr, errSpansExpr, servicesArrExpr,
 		aiModelExpr, aiTokensExpr,
 		fullTable,
 		tsCol, start.UTC().Format("2006-01-02 15:04:05.000"),
@@ -1017,6 +1163,9 @@ func (s *Server) handleListTraces(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
+	}
+	if rows == nil {
+		rows = make([]map[string]any, 0)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"lens_id": traceLens.ID,
@@ -1047,10 +1196,14 @@ func (s *Server) handleGetTraceDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if spans == nil {
+		spans = make([]map[string]any, 0)
+	}
+
 	// Cross-correlate logs & brownfield wide-event business tables sharing this TraceID!
 	allLenses, _ := s.cfg.Store.ListLenses(r.Context(), traceLens.ConnectionID)
-	var correlatedLogs []map[string]any
-	var correlatedBusinessEvents []map[string]any
+	correlatedLogs := make([]map[string]any, 0)
+	correlatedBusinessEvents := make([]map[string]any, 0)
 
 	for _, l := range allLenses {
 		if l.ID == traceLens.ID || l.Fields.TraceID == "" || l.Database == "system" {
